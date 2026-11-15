@@ -11,6 +11,21 @@ RTC_DECLARE_GLOBALS(BARNEY_NS::native::OptixGlobals);
 
 namespace BARNEY_NS {
   namespace native {
+#if BARNEY_RTC_CUDA
+    /*! split trace kind for each NanoVDB build type */
+    template<typename T>
+    constexpr int nanovdbSplitKind()
+    {
+#define BARNEY_NANOVDB_SPLIT_KIND(BuildType, Suffix, EnumName)          \
+      if constexpr (std::is_same_v<T,BuildType>)                         \
+        return SPLIT_KIND_VOL_NANOVDB_##EnumName;                        \
+      else
+      BARNEY_NANOVDB_FLOAT_TYPES(BARNEY_NANOVDB_SPLIT_KIND)
+#undef BARNEY_NANOVDB_SPLIT_KIND
+      return SPLIT_KIND_NONE;
+    }
+#endif
+
     template<typename T>
     struct MCAccel_NanoVDB_Programs {
       static inline __rtc_device
@@ -41,6 +56,20 @@ namespace BARNEY_NS {
       static inline __rtc_device
       void anyHit(rtc::TraceInterface &ti)
       { /* nothing to do */ }
+
+#if BARNEY_RTC_CUDA
+      /*! split trace: volume kind for the traverse kernel's dispatch, and
+          the resolve program that shades the recorded collision */
+      static constexpr int splitTraceKind = nanovdbSplitKind<T>();
+#if RTC_DEVICE_CODE
+      static inline __rtc_device
+      void resolve(rtc::TraceInterface &ti)
+      {
+        // getRayTmax() = the recorded collision distance
+        MCVolumeAccel<NanoVDBDataSampler<T>>::template isProgImpl<VOL_RESOLVE>(ti);
+      }
+#endif
+#endif
     };
 
     // OptiX creates a module per geometry type from this shared PTX. Keep

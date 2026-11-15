@@ -22,7 +22,25 @@ namespace BARNEY_NS {
     { return ig->getDD(); }
     
     Device::~Device()
-    {}
+    {
+      if (traceScratch) {
+        SetActiveGPU forDuration(this);
+        BARNEY_CUDA_CALL_NOTHROW(Free(traceScratch));
+      }
+    }
+
+    void *Device::getTraceScratch(size_t numBytes)
+    {
+      if (numBytes > traceScratchBytes) {
+        SetActiveGPU forDuration(this);
+        // pending kernels on our stream may still use the old buffer
+        BARNEY_CUDA_CALL(StreamSynchronize(stream));
+        if (traceScratch) BARNEY_CUDA_CALL(Free(traceScratch));
+        BARNEY_CUDA_CALL(Malloc(&traceScratch, numBytes));
+        traceScratchBytes = numBytes;
+      }
+      return traceScratch;
+    }
     
     std::string Device::toString() const
     { return "rtc::cuda::Device(physical="+std::to_string(physicalID)+")"; }

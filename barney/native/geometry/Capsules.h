@@ -40,6 +40,7 @@ namespace BARNEY_NS {
       { return "Capsules{}"; }
     
       void commit() override;
+      bool splitTraceCapable() const override { return true; }
     
       // ------------------------------------------------------------------
       /*! @{ parameter set/commit interface */

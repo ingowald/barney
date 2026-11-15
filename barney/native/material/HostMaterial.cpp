@@ -182,6 +182,7 @@ namespace BARNEY_NS {
 
       dd.alphaMode = mode;
       dd.alphaCutoff = alphaCutoffSet ? alphaCutoff : 0.5f;
+      packedAlphaMode = mode;
     }
 
     void HostMaterial::commit()

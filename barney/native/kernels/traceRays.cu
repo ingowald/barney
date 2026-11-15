@@ -53,6 +53,24 @@ namespace BARNEY_NS {
           dd.world     = model->world->getDD(device);//,rngSeed);
           dd.accel     = model->getInstanceAccel(device);
           dd.cutPlane  = activeCutPlane;
+          // split trace (cuda backend): traverse without shading, then
+          // shade only the closest hit. Only valid when no any-hit can
+          // reject a hit: opaque materials, no cut plane (which rejects
+          // in any-hit/intersect), no volumes. BARNEY_CONFIG=splitTrace=off
+          // forces the legacy kernel.
+          {
+            // a cut plane can reject a hit only if its normal is non-zero
+            // (or it is degenerate with w < 0); ANARI's default (0,0,0,0)
+            // and barney's (.., -1e30) sentinel never reject anything
+            const vec4f &cp = activeCutPlane;
+            const bool cutPlaneActive
+              =  cp.w > -1e28f
+              && (cp.x != 0.f || cp.y != 0.f || cp.z != 0.f || cp.w < 0.f);
+            dd.splitTrace
+              = FromEnv::explicitlyDisabled("splitTrace")
+              ? 0
+              : model->splitTraceMode(cutPlaneActive);
+          }
 
           if (FromEnv::logQueues) {
             std::stringstream ss;

@@ -21,6 +21,9 @@ namespace BARNEY_NS {
       struct SBTHeader {
         AHProg ah;
         CHProg ch;
+        /*! split trace: see UserGeomType::resolve/kind (0 for triangles) */
+        ResolveProg resolve;
+        int32_t     kind;
         union {
           struct {
             const vec3f *vertices;

@@ -13,6 +13,7 @@
 #include "native/render/World.h"
 #include "native/render/OptixGlobals.h"
 #include "native/material/DeviceMaterial.h"
+#include "native/render/SplitTraceKinds.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -65,7 +66,18 @@ namespace BARNEY_NS {
       /*! optix isec prog for this class of accels */
       static inline __rtc_device
       void isProg(rtc::TraceInterface &ti);
+
+      /*! VOL_LEGACY: the isec prog above (sample + record the hit).
+          VOL_TRAVERSE: split trace kernel; find the first collision and
+          report it only, clipped to the current closest hit.
+          VOL_RESOLVE: split resolve; shade the recorded collision from a
+          single transfer-function sample there (no re-walk). */
+      template<int VMODE>
+      static BARNEY_PROGRAM_INLINE __rtc_device
+      void isProgImpl(rtc::TraceInterface &ti);
 #endif 
+
+      bool splitTraceCapable() const override { return true; }
     
       MajorantsGrid::SP majorantsGrid;
       const std::shared_ptr<SFSampler> sfSampler;
@@ -574,6 +586,12 @@ namespace BARNEY_NS {
     template<typename SFSampler>
     inline __rtc_device
     void MCVolumeAccel<SFSampler>::isProg(rtc::TraceInterface &ti)
+    { isProgImpl<VOL_LEGACY>(ti); }
+
+    template<typename SFSampler>
+    template<int VMODE>
+    BARNEY_PROGRAM_INLINE __rtc_device
+    void MCVolumeAccel<SFSampler>::isProgImpl(rtc::TraceInterface &ti)
     {
       const void *pd = ti.getProgramData();
            
@@ -594,6 +612,95 @@ namespace BARNEY_NS {
       vec3f obj_org = ti.getObjectRayOrigin();
       vec3f obj_dir = ti.getObjectRayDirection();
 
+      /* shading tail: record a volume hit at distance tHit with
+         transfer-function sample 'sample'. Shared by the legacy pass (at
+         the Woodcock collision) and the split resolve pass (at the
+         collision the traverse pass recorded). */
+      auto onCollision = [&](const float tHit, const vec4f &sample)
+      {
+        vec3f P_obj = obj_org + tHit * obj_dir;
+        vec3f P = ti.transformPointFromObjectToWorldSpace(P_obj);
+        vec3f tint = getPos(sample);
+        // Emission is added at the collision itself, so it does
+        // not depend on volume bounces (multi-scattering).
+        vec3f emission = vec3f(0.f);
+        if (self.volume.principled.enabled) {
+          float scalar = self.volume.sampleScalar(P_obj, dbg);
+          emission
+            = principledCollisionEmission(scalar,
+                                          self.volume.emissionXf,
+                                          self.volume.emissionXfActive,
+                                          self.volume.principled);
+        }
+#if BARNEY_USE_MULTI_SCATTERING
+        float hitScatteringAlbedo
+          = self.volume.principled.enabled
+          ? 1.f
+          : self.volume.scatteringAlbedo;
+        if (reduce_max(emission) > 0.f) {
+          ray.setVolumeHitWithEmission(P,
+                                       tHit,
+                                       tint,
+                                       self.volume.anisotropy,
+                                       hitScatteringAlbedo,
+                                       emission);
+        } else {
+          ray.setVolumeHit(P,
+                           tHit,
+                           tint,
+                           self.volume.anisotropy,
+                           hitScatteringAlbedo);
+        }
+#else
+        if (reduce_max(emission) > 0.f) {
+          // isotropic HG with SimplePhase's default 0.7 reflectance:
+          // same direct lighting as setVolumeHit(P,t,tint), plus
+          // the emission.
+          ray.setVolumeHitWithEmission(P,
+                                       tHit,
+                                       tint,
+                                       /*anisotropy*/0.f,
+                                       /*scatteringAlbedo*/.7f,
+                                       emission);
+        } else {
+          ray.setVolumeHit(P,
+                           tHit,
+                           tint);
+        }
+#endif
+
+        // Write hit IDs for AOV channels on first non-transparent voxel
+        const OptixGlobals &globals = OptixGlobals::get(ti);
+        if (globals.hitIDs) {
+          const int rayID
+            = ti.getLaunchIndex().x
+            + ti.getLaunchDims().x
+            * ti.getLaunchIndex().y;
+          if (tHit < globals.hitIDs[rayID].depth) {
+            globals.hitIDs[rayID].primID = ti.getPrimitiveIndex();
+            globals.hitIDs[rayID].instID
+              = globals.world.instIDToUserInstID
+              ? globals.world.instIDToUserInstID[ti.getInstanceID()]
+              : ti.getInstanceID();
+            globals.hitIDs[rayID].objID  = self.volume.userID;
+            globals.hitIDs[rayID].depth  = tHit;
+          }
+        }
+
+        ti.reportIntersection(tHit, 0);
+      };
+
+      if constexpr (VMODE == VOL_RESOLVE) {
+        // split resolve: re-evaluate the transfer-function sample at the
+        // recorded collision -- the same expression Woodcock::sampleRange
+        // evaluated there -- and shade it. No DDA, no random numbers: the
+        // ray's seed was already advanced by the traverse pass.
+        const float tHit = ti.getRayTmax();
+        const vec4f sample = self.volume.sampleAndMap(obj_org+tHit*obj_dir,dbg);
+        onCollision(tHit,sample);
+        return;
+      }
+
       auto objRay = ray;
       objRay.org = obj_org;
       objRay.dir = obj_dir;
@@ -613,8 +720,14 @@ namespace BARNEY_NS {
       dda_org = (dda_org - mcGridOrigin) * rcp(mcGridSpacing);
       dda_dir = dda_dir * rcp(mcGridSpacing);
 
+      // (advances the ray's seed once per volume test, in traversal order,
+      // in both the legacy and the split traverse pass)
       Random rng(ray.rngSeed,hash(ti.getRTCInstanceIndex(),
                                   ti.getGeometryIndex(),0));
+      // split traverse pass: nothing is shaded, so ray.tMax is not the
+      // current closest hit; clip to the traversal's own tMax instead
+      const float rayClip
+        = (VMODE == VOL_TRAVERSE) ? ti.getRayTmax() : ray.tMax;
       dda3(dda_org,dda_dir,tRange.upper,
            vec3ui(self.mcGrid.dims),
            [&](const vec3i &cellIdx, float t0, float t1) -> bool
@@ -624,7 +737,7 @@ namespace BARNEY_NS {
              if (majorant == 0.f) return true;
                 
              vec4f   sample = 0.f;
-             range1f tRange = {t0,min(t1,ray.tMax)};
+             range1f tRange = {t0,min(t1,rayClip)};
              if (!Woodcock::sampleRange(sample,
                                         self.volume,
                                         obj_org,
@@ -639,77 +752,12 @@ namespace BARNEY_NS {
                              sample.y,
                              sample.z,
                              sample.w);
-                
-             vec3f P_obj = obj_org + tRange.upper * obj_dir;
-             vec3f P = ti.transformPointFromObjectToWorldSpace(P_obj);
-             vec3f tint = getPos(sample);
-             // Emission is added at the collision itself, so it does
-             // not depend on volume bounces (multi-scattering).
-             vec3f emission = vec3f(0.f);
-             if (self.volume.principled.enabled) {
-               float scalar = self.volume.sampleScalar(P_obj, dbg);
-               emission
-                 = principledCollisionEmission(scalar,
-                                               self.volume.emissionXf,
-                                               self.volume.emissionXfActive,
-                                               self.volume.principled);
+             if constexpr (VMODE == VOL_TRAVERSE) {
+               // geometry only: report the collision, shade in resolve
+               ti.reportIntersection(tRange.upper, 0);
+               return false;
              }
-#if BARNEY_USE_MULTI_SCATTERING
-             float hitScatteringAlbedo
-               = self.volume.principled.enabled
-               ? 1.f
-               : self.volume.scatteringAlbedo;
-             if (reduce_max(emission) > 0.f) {
-               ray.setVolumeHitWithEmission(P,
-                                            tRange.upper,
-                                            tint,
-                                            self.volume.anisotropy,
-                                            hitScatteringAlbedo,
-                                            emission);
-             } else {
-               ray.setVolumeHit(P,
-                                tRange.upper,
-                                tint,
-                                self.volume.anisotropy,
-                                hitScatteringAlbedo);
-             }
-#else
-             if (reduce_max(emission) > 0.f) {
-               // isotropic HG with SimplePhase's default 0.7 reflectance:
-               // same direct lighting as setVolumeHit(P,t,tint), plus
-               // the emission.
-               ray.setVolumeHitWithEmission(P,
-                                            tRange.upper,
-                                            tint,
-                                            /*anisotropy*/0.f,
-                                            /*scatteringAlbedo*/.7f,
-                                            emission);
-             } else {
-               ray.setVolumeHit(P,
-                                tRange.upper,
-                                tint);
-             }
-#endif
-
-             // Write hit IDs for AOV channels on first non-transparent voxel
-             const OptixGlobals &globals = OptixGlobals::get(ti);
-             if (globals.hitIDs) {
-               const int rayID
-                 = ti.getLaunchIndex().x
-                 + ti.getLaunchDims().x
-                 * ti.getLaunchIndex().y;
-               if (tRange.upper < globals.hitIDs[rayID].depth) {
-                 globals.hitIDs[rayID].primID = ti.getPrimitiveIndex();
-                 globals.hitIDs[rayID].instID
-                   = globals.world.instIDToUserInstID
-                   ? globals.world.instIDToUserInstID[ti.getInstanceID()]
-                   : ti.getInstanceID();
-                 globals.hitIDs[rayID].objID  = self.volume.userID;
-                 globals.hitIDs[rayID].depth  = tRange.upper;
-               }
-             }
-
-             ti.reportIntersection(tRange.upper, 0);
+             onCollision(tRange.upper,sample);
              return false;
            },
            /*NO debug:*/false

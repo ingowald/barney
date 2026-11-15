@@ -49,6 +49,20 @@ namespace BARNEY_NS {
       static inline __rtc_device
       void anyHit(rtc::TraceInterface &ti)
       { /* nothing to do */ }
+
+#if BARNEY_RTC_CUDA
+      /*! split trace: volume kind for the traverse kernel's dispatch, and
+          the resolve program that shades the recorded collision */
+      static constexpr int splitTraceKind = SPLIT_KIND_VOL_AMR;
+#if RTC_DEVICE_CODE
+      static inline __rtc_device
+      void resolve(rtc::TraceInterface &ti)
+      {
+        // getRayTmax() = the recorded collision distance
+        MCVolumeAccel<BlockStructuredCuBQLSampler>::template isProgImpl<VOL_RESOLVE>(ti);
+      }
+#endif
+#endif
     };
 
 

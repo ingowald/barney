@@ -75,6 +75,9 @@ namespace BARNEY_NS {
 
     bool FromEnv::enabled(const std::string &key)
     {
+      // local (non-MPI) contexts never call init(); parse lazily so
+      // BARNEY_CONFIG keys work everywhere (init() runs only once)
+      init();
       auto &boolValues = fromEnv::boolValues;
       auto it = boolValues.find(key);
       if (it == boolValues.end()) return false;
@@ -83,6 +86,9 @@ namespace BARNEY_NS {
     
     bool FromEnv::explicitlyDisabled(const std::string &key)
     {
+      // local (non-MPI) contexts never call init(); parse lazily so
+      // BARNEY_CONFIG keys work everywhere (init() runs only once)
+      init();
       auto &boolValues = fromEnv::boolValues;
       auto it = boolValues.find(key);
       if (it == boolValues.end()) return false;

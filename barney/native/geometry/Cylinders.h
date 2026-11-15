@@ -33,6 +33,7 @@ namespace BARNEY_NS {
       { return "Cylinders{}"; }
     
       void commit() override;
+      bool splitTraceCapable() const override { return true; }
     
       // ------------------------------------------------------------------
       /*! @{ parameter set/commit interface */

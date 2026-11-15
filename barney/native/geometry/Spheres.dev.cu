@@ -4,6 +4,7 @@
 
 #include "native/geometry/Spheres.h"
 #include "native/render/HitIDs.h"
+#include "native/geometry/SpheresIntersect.h"
 
 RTC_DECLARE_GLOBALS(BARNEY_NS::native::OptixGlobals);
 
@@ -132,67 +133,37 @@ namespace BARNEY_NS {
       static inline __rtc_device
       void intersect(rtc::TraceInterface &ti)
       {
-        const int primID = ti.getPrimitiveIndex();//optixGetPrimitiveIndex();
+        float hit_t;
+        if (!spheresIntersectGeometry(ti,hit_t)) return;
+        // Cut-plane: reject hits on the invisible side
+        if (OptixGlobals::hitOnInvisibleSide(OptixGlobals::get(ti), hit_t, ti))
+          return;
+        shadeHit(ti,hit_t);
+      }
+
+      /*! split trace: geometry is intersected by the traverse-only kernel
+          (SpheresSplitIntersect); this shades the recorded closest hit
+          once. ray.P still holds that hit's object-space position. */
+      static constexpr int splitTraceKind = SPLIT_KIND_SPHERES;
+      static inline __rtc_device
+      void resolve(rtc::TraceInterface &ti)
+      {
+        shadeHit(ti,ti.getRayTmax());
+      }
+
+      /*! coverage, hit attributes, material and hit IDs for a hit at
+          world distance hit_t whose object-space position is in ray.P */
+      static BARNEY_PROGRAM_INLINE __rtc_device
+      void shadeHit(rtc::TraceInterface &ti, float hit_t)
+      {
+        const int primID = ti.getPrimitiveIndex();
         const auto &self = *(const Spheres::DD*)ti.getProgramData();
-        // = owl::getProgramData<Spheres::DD>();
-        auto &ray = *(Ray*)ti.getPRD();//owl::getPRD<Ray>();
+        auto &ray = *(Ray*)ti.getPRD();
 #ifdef NDEBUG
         bool dbg = false;
 #else
         bool dbg = ray.dbg();
 #endif
-
-        vec3f center = self.origins[primID];
-        float radius = self.radii?self.radii[primID]:self.defaultRadius;
-      
-        // with "move the origin" trick; see Ray Tracing Gems 2
-        // const vec3f old_org  = optixGetObjectRayOrigin();
-        const vec3f old_org  = ti.getObjectRayOrigin();
-        // const vec3f dir  = optixGetObjectRayDirection();
-        const vec3f dir  = ti.getObjectRayDirection();
-        vec3f org = old_org;
-        float t_move = max(0.f,length(center - old_org)-3.f*radius);
-        org = org + t_move * dir;
-        float t_max = ti.getRayTmax() - t_move;
-        if (t_max < 0.f) return;
-
-        float hit_t = t_max;
-
-        float tmin = max(0.f,ti.getRayTmin()-t_move);
-        const vec3f oc = org - center;
-        const float a = dot(dir,dir);
-        const float b = dot(oc, dir);
-        const float c = dot(oc, oc) - radius * radius;
-        const float discriminant = b * b - a * c;
-    
-        if (discriminant < 0.f) return;
-    
-        {
-          float temp = (-b - sqrtf(discriminant)) / a;
-          if (temp < hit_t && temp > tmin) 
-            hit_t = temp;
-        }
-      
-        {
-          float temp = (-b + sqrtf(discriminant)) / a;
-          if (temp < hit_t && temp > tmin) 
-            hit_t = temp;
-        }
-      
-
-      
-        if (hit_t >= t_max) return;
-        
-        // if (hit_t < t_max) {
-        // "abuse" ray.P to store local sphere coordinate
-        vec3f osPositionOfHit = /*shifted!*/org + /*shifted!*/hit_t*dir;
-        ray.P = osPositionOfHit;
-        
-        hit_t += t_move;
-        
-        // Cut-plane: reject hits on the invisible side
-        if (OptixGlobals::hitOnInvisibleSide(OptixGlobals::get(ti), hit_t, ti))
-          return;
         
         
 

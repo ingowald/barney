@@ -8,6 +8,7 @@
 #include "native/ModelSlot.h"
 #include "native/render/SamplerRegistry.h"
 #include "native/render/MaterialRegistry.h"
+#include "native/render/SplitTraceDispatch.h"
 
 RTC_DECLARE_GLOBALS(BARNEY_NS::native::OptixGlobals);
 
@@ -15,6 +16,9 @@ namespace BARNEY_NS {
   namespace native {
 
     struct TraceRays {
+      /*! host: trace kernels for this launch (see RTC_CUDA_TRACE_LAUNCH) */
+      static int splitTraceMode(const void *h_lpData)
+      { return ((const OptixGlobals *)h_lpData)->splitTrace; }
 #if RTC_DEVICE_CODE
       inline __rtc_device static 
       void run(rtc::TraceInterface &ti);
@@ -41,7 +45,11 @@ namespace BARNEY_NS {
       if (dir.x == 0.f) dir.x = 1e-6f;
       if (dir.y == 0.f) dir.y = 1e-6f;
       if (dir.z == 0.f) dir.z = 1e-6f;
+#if BARNEY_RTC_CUDA
+      ti.template traceRayT<SplitTraceDispatch>(lp.accel,
+#else
       ti.traceRay(lp.accel,
+#endif
                   ray.org,
                   dir,
                   0.f,

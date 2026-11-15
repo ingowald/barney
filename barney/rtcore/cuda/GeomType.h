@@ -19,6 +19,9 @@ namespace BARNEY_NS {
     typedef void (*IntersectProg)(TraceInterface &ti);
     typedef void (*AHProg)(TraceInterface &ti);
     typedef void (*CHProg)(TraceInterface &ti);
+    /*! split trace: shade a recorded closest hit exactly once (resolve
+        kernel only; never called during traversal) */
+    typedef void (*ResolveProg)(TraceInterface &ti);
     
     struct GeomType
     {
@@ -47,6 +50,11 @@ namespace BARNEY_NS {
       IntersectProg const intersect;
       AHProg const ah;
       CHProg const ch;
+      /*! split trace support: 'kind' != 0 means the traverse-only kernel
+          intersects this type without a function pointer, and 'resolve'
+          shades its closest hit */
+      ResolveProg resolve = 0;
+      int         kind    = 0;
     };
 
     struct TrianglesGeomType : public GeomType {
@@ -59,6 +67,8 @@ namespace BARNEY_NS {
 
       AHProg const ah;
       CHProg const ch;
+      /*! split trace: shades an already accepted hit (no coverage) */
+      ResolveProg resolve = 0;
     };
   }
 }

@@ -26,6 +26,7 @@ namespace BARNEY_NS {
       { return "Spheres{}"; }
 
       void commit() override;
+      bool splitTraceCapable() const override { return true; }
     
       // ------------------------------------------------------------------
       /*! @{ parameter set/commit interface */

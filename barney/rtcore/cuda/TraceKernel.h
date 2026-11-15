@@ -11,7 +11,11 @@ namespace BARNEY_NS {
     
     struct Device;
 
-    typedef void (*TraceLaunchFct)(Device *device, vec2i dims, const void *lpData);
+    /*! d_lpData: device copy of the launch params; h_lpData: host copy,
+        so the launcher can choose kernels from host-visible state */
+    typedef void (*TraceLaunchFct)(Device *device, vec2i dims,
+                                   const void *d_lpData,
+                                   const void *h_lpData);
     
     struct TraceKernel2D {
       TraceKernel2D(Device *device,
@@ -33,7 +37,8 @@ namespace BARNEY_NS {
 #define RTC_IMPORT_TRACE2D(fileNameBase,name,sizeOfLP)          \
   void rtc_cuda_launch_##name(rtc::Device *device,              \
                               vec2i dims,                       \
-                              const void *lpData);              \
+                              const void *lpData,               \
+                              const void *h_lpData);            \
                                                                 \
   rtc::TraceKernel2D *createTrace_##name(rtc::Device *device)   \
   {                                                             \

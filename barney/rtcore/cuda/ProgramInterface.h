@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <type_traits>
 #include "rtcore/cudaCommon/ComputeInterface.h"
 #include "rtcore/cuda/Geom.h"
 
@@ -107,6 +108,19 @@ namespace BARNEY_NS {
                     float t0,
                     float t1,
                     void *prdPtr);
+
+      /*! same as traceRay(), but in the split trace kernel user geometry
+          is intersected through UserDispatch::intersect(kind,ti) -- a
+          compile-time switch supplied by the renderer -- instead of a
+          function pointer, so the kernel stays free of indirect calls */
+      template<typename UserDispatch>
+      inline __device__
+      void traceRayT(rtc::AccelHandle world,
+                     vec3f org,
+                     vec3f dir,
+                     float t0,
+                     float t1,
+                     void *prdPtr);
       
       inline __device__
       bool intersectTriangle(const vec3f v0,const vec3f v1,const vec3f v2, bool dbg=false);
@@ -133,12 +147,54 @@ namespace BARNEY_NS {
       } world, object;
       const InstanceGroup::InstanceRecord *currentInstance;
       bool rejectThisHit;
+
+      /*! split trace: 0 = legacy (shading runs inside traversal),
+          1 = traverse only and record the closest hit (user geometry
+          through compile-time dispatch), 3 = like 1 for worlds without
+          user geometry (smaller kernel), 4 = like 1 plus an inline
+          per-candidate filter (cut plane, coverage), 5 = like 4 plus
+          macro-cell volumes, 2 = resolve:
+          re-create the hit state from the record and shade it exactly
+          once. Each mode has its own kernel that sets this to a literal,
+          so the other modes' paths (and their calls) fold away. */
+      struct HitRecord {
+        vec2f triangleBarycentrics;
+        int   primID;
+        int   geomID;
+        int   instID;
+        float tMax;
+      };
+      int        traceMode  = 0;
+      HitRecord *hitRecords = 0;
     };
 
   }
 }
 
 #define RTC_DECLARE_GLOBALS(ignore) /* ignore */
+
+namespace BARNEY_NS {
+  namespace rtc {
+    /*! a user-geometry program set opts into the split trace path by
+        declaring 'static constexpr int splitTraceKind' (> 0) and a
+        'static void resolve(TraceInterface&)'; everything else is kind 0
+        and forces the legacy kernel */
+    template<typename T, typename = void>
+    struct SplitTraceTraits {
+      static constexpr int kind = 0;
+#if RTC_DEVICE_CODE
+      static inline __device__ ResolveProg resolve() { return 0; }
+#endif
+    };
+    template<typename T>
+    struct SplitTraceTraits<T,std::void_t<decltype(T::splitTraceKind)>> {
+      static constexpr int kind = T::splitTraceKind;
+#if RTC_DEVICE_CODE
+      static inline __device__ ResolveProg resolve() { return T::resolve; }
+#endif
+    };
+  }
+}
 
 
 
@@ -176,6 +232,8 @@ namespace BARNEY_NS {
     h->ah = has_ah?type::anyHit:0;                                      \
     h->ch = has_ch?type::closestHit:0;                                  \
     h->user.intersect = type::intersect;                                \
+    h->resolve = rtc::SplitTraceTraits<type>::resolve();                \
+    h->kind = rtc::SplitTraceTraits<type>::kind;                        \
   }                                                                     
 #else
 # define RTC_CUDA_USERGEOM_KERNELS(name,type,has_ah,has_ch)             \
@@ -214,7 +272,7 @@ namespace BARNEY_NS {
     rtc::Geom::SBTHeader hh;                                            \
     BARNEY_CUDA_CALL(Memcpy(&hh,h,sizeof(hh),cudaMemcpyDefault));       \
     BARNEY_CUDA_CALL(Free(h));                                          \
-    return new rtc::UserGeomType                                        \
+    rtc::UserGeomType *ugt = new rtc::UserGeomType                      \
       (device,                                                          \
        sizeof(DD),                                                      \
        _rtc_cuda_writeBounds__##name,                                   \
@@ -222,6 +280,9 @@ namespace BARNEY_NS {
        hh.ah,                                                           \
        hh.ch                                                            \
        );                                                               \
+    ugt->resolve = hh.resolve;                                          \
+    ugt->kind = hh.kind;                                                \
+    return ugt;                                                         \
   }
 
 
@@ -232,6 +293,7 @@ namespace BARNEY_NS {
   {                                                                     \
     h->ah = has_ah?Programs::anyHit:0;                                  \
     h->ch = has_ch?Programs::closestHit:0;                              \
+    h->resolve = rtc::SplitTraceTraits<Programs>::resolve();            \
   }                                                                     
 #else
 # define RTC_CUDA_TRIANGLES_WRITEADDR(name,Programs,has_ah,has_ch)      \
@@ -250,9 +312,11 @@ namespace BARNEY_NS {
     device->sync();                                                     \
     rtc::Geom::SBTHeader hh;                                            \
     BARNEY_CUDA_CALL(Memcpy(&hh,h,sizeof(hh),cudaMemcpyDefault));       \
-    return new rtc::TrianglesGeomType                                   \
+    rtc::TrianglesGeomType *tgt = new rtc::TrianglesGeomType            \
       (device,                                                          \
        sizeof(DD),                                                      \
        hh.ah,                                                           \
        hh.ch);                                                          \
+    tgt->resolve = hh.resolve;                                          \
+    return tgt;                                                         \
   }

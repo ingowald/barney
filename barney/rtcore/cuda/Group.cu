@@ -286,6 +286,8 @@ namespace BARNEY_NS {
           = (Geom::SBTHeader *)sbtPointer;
         header->ah = ((TrianglesGeomType*)geom->gt)->ah;
         header->ch = ((TrianglesGeomType*)geom->gt)->ch;
+        header->resolve = ((TrianglesGeomType*)geom->gt)->resolve;
+        header->kind = 0;
         header->triangles.vertices = (const vec3f*)geom->vertices->getDD();
         header->triangles.indices  = (const vec3i*)geom->indices->getDD();
         assert(header->triangles.vertices);
@@ -452,6 +454,8 @@ namespace BARNEY_NS {
         header->ah = ((UserGeomType*)geom->gt)->ah;
         header->ch = ((UserGeomType*)geom->gt)->ch;
         header->user.intersect = ((UserGeomType*)geom->gt)->intersect;
+        header->resolve = ((UserGeomType*)geom->gt)->resolve;
+        header->kind = ((UserGeomType*)geom->gt)->kind;
         // header->user.bounds = ((UserGeomType*)geom->gt)->bounds;
         memcpy(sbtPointer+sizeof(Geom::SBTHeader),
                geom->data.data(),geom->data.size());

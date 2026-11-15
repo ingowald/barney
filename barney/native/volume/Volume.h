@@ -36,6 +36,10 @@ namespace BARNEY_NS {
       virtual void rebuildMajorantsOnly();
       virtual void refreshDeviceData();
 
+      /*! true if the cuda backend's split trace kernels can intersect
+          this accel's geometry (see native/render/SplitTraceDispatch.h) */
+      virtual bool splitTraceCapable() const { return false; }
+
       const TransferFunction *getXF() const;
     
       Volume      *const volume = 0;

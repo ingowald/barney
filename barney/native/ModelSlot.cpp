@@ -254,6 +254,36 @@ namespace BARNEY_NS {
     }
 
     
+    int ModelSlot::splitTraceMode(bool cutPlaneActive) const
+    {
+      bool userGeoms = false;
+      bool volumes = false;
+      bool needFilter = cutPlaneActive;
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &volume : group->volumes) {
+          if (!volume) continue;
+          if (!volume->accel || !volume->accel->splitTraceCapable()) return 0;
+          volumes = true;
+        }
+        for (auto &geom : group->geoms) {
+          if (!geom) continue;
+          if (!geom->splitTraceCapable()) return 0;
+          auto material = geom->getMaterial();
+          const bool opaque = !material || material->isOpaque();
+          if (geom->isTriangleMesh()) {
+            if (!opaque) needFilter = true;
+          } else {
+            if (!opaque) return 0;
+            userGeoms = true;
+          }
+        }
+      }
+      if (volumes) return 5;
+      if (needFilter) return 4;
+      return userGeoms ? 1 : 3;
+    }
+
   }
 }
 

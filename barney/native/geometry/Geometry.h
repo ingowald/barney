@@ -74,6 +74,13 @@ namespace BARNEY_NS {
                      const Object::SP &value) override;
     
       HostMaterial::SP getMaterial() const;
+
+      /*! true if this geometry can be traced by the split (traverse-only
+          + resolve) kernels: triangles, or a user geometry whose device
+          programs declare a splitTraceKind */
+      virtual bool splitTraceCapable() const { return false; }
+      /*! triangle meshes are intersected natively, not as user geometry */
+      virtual bool isTriangleMesh() const { return false; }
       void setMaterial(HostMaterial::SP);
 
       /*! @{ the different intersectable objects that this geometry

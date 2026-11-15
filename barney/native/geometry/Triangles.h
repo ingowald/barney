@@ -42,6 +42,8 @@ namespace BARNEY_NS {
       // ------------------------------------------------------------------
       /*! @{ parameter set/commit interface */
       void commit() override;
+      bool splitTraceCapable() const override { return true; }
+      bool isTriangleMesh() const override { return true; }
       void writeDD(Triangles::DD &dd, Device *device);
       bool setData(const std::string &member,
                    const Data::SP &value) override;

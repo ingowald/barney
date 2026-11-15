@@ -31,6 +31,7 @@ namespace BARNEY_NS {
       { return "Cones{}"; }
     
       void commit() override;
+      bool splitTraceCapable() const override { return true; }
     
       // ------------------------------------------------------------------
       /*! @{ parameter set/commit interface */

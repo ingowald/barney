@@ -59,6 +59,12 @@ namespace BARNEY_NS {
 
       /*! cutting plane (nx,ny,nz,d); disabled when w <= -1e28 */
       vec4f            cutPlane{0.f, 0.f, 0.f, -1e30f};
+
+      /*! host-side decision (cuda backend): 0 = legacy kernel that shades
+          inside traversal; 1 = split traverse-only + resolve kernels;
+          3 = split, triangles-only traverse kernel. See
+          Context::traceRaysLocally and ModelSlot::splitTraceMode */
+      int              splitTrace = 0;
     };
 
 #if BARNEY_DEVICE_PROGRAM

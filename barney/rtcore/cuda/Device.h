@@ -52,7 +52,12 @@ namespace BARNEY_NS {
                            const void *initValues = 0);
       void freeBuffer(Buffer *);
       Denoiser *createDenoiser();
-      
+
+      /*! device-resident scratch for the split trace path's per-ray hit
+          records; grows on demand, never shrinks, freed with the device */
+      void *getTraceScratch(size_t numBytes);
+      void  *traceScratch      = 0;
+      size_t traceScratchBytes = 0;
     };
 
     struct Denoiser

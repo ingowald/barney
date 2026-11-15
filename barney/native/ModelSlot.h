@@ -51,6 +51,15 @@ namespace BARNEY_NS {
         std::vector<int>       userIDs;
       } instances;
 
+      /*! split trace kernels this world can use: 0 = none (legacy), 1 =
+          split with user geometry, 3 = split, triangles only, 4 = split
+          with an inline per-candidate filter (cut plane and/or
+          non-opaque triangle materials), 5 = like 4 with macro-cell
+          volumes. Requires split-capable geometry and volume types, and
+          opaque materials on user geometry (their coverage logic is not
+          split yet). */
+      int splitTraceMode(bool cutPlaneActive) const;
+
       rtc::AccelHandle getInstanceAccel(Device *device)
       {
         auto *pld = getPLD(device);
