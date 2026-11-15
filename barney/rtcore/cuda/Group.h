@@ -6,6 +6,7 @@
 
 #include "rtcore/cudaCommon/Device.h"
 #include <cuBQL/bvh.h>
+#include "rtcore/cuda/ClusterBLAS.h"
 
 namespace BARNEY_NS {
   namespace rtc {
@@ -41,6 +42,8 @@ namespace BARNEY_NS {
         uint32_t sbtEntrySize;
         // 28b..32b
         uint32_t/*bool*/ isTrianglesGroup;
+        /*! tensor-core trace (split mode 6); zero unless built */
+        ClusterBLAS clusters;
       };
 
       virtual DeviceRecord getRecord() = 0;
@@ -86,8 +89,15 @@ namespace BARNEY_NS {
     
     struct TrianglesGeomGroup : public GeomGroup {
       TrianglesGeomGroup(Device *device, const std::vector<Geom *> &geoms);
+      ~TrianglesGeomGroup();
       void buildAccel() override;
       DeviceRecord getRecord() override;
+
+      /*! (re)build the tensor-core cluster BLAS from per-prim bounds in
+          'prims' order (before the SIMT BVH reorders prims) */
+      void buildClusterBLAS(const box3f *primBounds);
+      void freeClusterBLAS();
+      ClusterBLAS clusters = {};
     };
     
     struct UserGeomGroup : public GeomGroup {

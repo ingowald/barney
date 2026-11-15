@@ -241,6 +241,9 @@ namespace BARNEY_NS {
       /*! cut plane active during the current renderTiles() call;
         populated from Renderer::cutPlane and read by traceRaysLocally */
       vec4f activeCutPlane{0.f, 0.f, 0.f, -1e30f};
+      /*! path generation (bounce) of the rays currently being traced;
+          0 = camera rays (coherent) */
+      int currentGeneration = 0;
 
       // ------------------------------------------------------------------
       // object reference handling

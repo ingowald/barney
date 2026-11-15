@@ -17,6 +17,8 @@
 
 #include "cuBQL/bvh.h"
 #include "cuBQL/builder/cuda.h"
+#include <cub/cub.cuh>
+#include <cuda_fp16.h>
 
 namespace BARNEY_NS {
   namespace rtc {
@@ -258,6 +260,206 @@ namespace BARNEY_NS {
     }
     
     
+    // ==================================================================
+    // tensor-core cluster BLAS (see ClusterBLAS.h)
+    // ==================================================================
+    __global__ void k_markClusterLeaves(const cuBQL::bvh3f::Node *nodes,
+                                        int numNodes, uint32_t *flags)
+    {
+      const int i = threadIdx.x+blockIdx.x*blockDim.x;
+      if (i >= numNodes) return;
+      flags[i] = nodes[i].admin.count > 0 ? 1u : 0u;
+    }
+
+    inline __device__ uint32_t packHalf2(float lo, float hi)
+    {
+      __half2 h = __floats2half2_rn(lo,hi);
+      return *(uint32_t *)&h;
+    }
+
+    enum { CB_WARPS = 4 };
+
+    /*! one warp per BVH node; leaves become clusters */
+    __global__ void __launch_bounds__(32*CB_WARPS)
+    k_buildClusters(cuBQL::bvh3f::Node *nodes,
+                    int numNodes,
+                    const uint32_t *bvhPrimIDs,
+                    const uint32_t *clusterOfNode,
+                    const GeomGroup::Prim *prims,
+                    const uint8_t *sbt,
+                    size_t sbtEntrySize,
+                    ClusterHeader *headers,
+                    uint32_t *frag,
+                    float4 *triV,
+                    int2 *slotPrim,
+                    float epsScale)
+    {
+      __shared__ float cols[CB_WARPS][CLUSTER_SIZE][3][8];
+      const int warp = threadIdx.x/32, lane = threadIdx.x&31;
+      const int ni = blockIdx.x*CB_WARPS + warp;
+      if (ni >= numNodes) return;
+      const cuBQL::bvh3f::Node node = nodes[ni];
+      if (node.admin.count == 0) return;
+      const int cid   = clusterOfNode[ni];
+      const int count = (int)node.admin.count;
+      const int ofs   = (int)node.admin.offset;
+      const vec3f lo = (const vec3f&)node.bounds.lower;
+      const vec3f hi = (const vec3f&)node.bounds.upper;
+      const vec3f center = 0.5f*(lo+hi);
+      const vec3f he = 0.5f*(hi-lo);
+      const float ext = max(max(he.x,he.y),max(he.z,1e-30f));
+      const float scale = 1.f/ext;
+      const int numGroups = (count+7)/8;
+      float maxM = 0.f, maxD = 0.f;
+      for (int s = lane; s < numGroups*8; s += 32) {
+        const int slot = cid*CLUSTER_SIZE + s;
+        if (s < count) {
+          const GeomGroup::Prim prim = prims[bvhPrimIDs[ofs+s]];
+          const Geom::SBTHeader *h
+            = (const Geom::SBTHeader *)(sbt + prim.geomID*sbtEntrySize);
+          const vec3i idx = h->triangles.indices[prim.primID];
+          const vec3f w[3] = { h->triangles.vertices[idx.x],
+                               h->triangles.vertices[idx.y],
+                               h->triangles.vertices[idx.z] };
+          for (int k=0;k<3;k++)
+            triV[slot*3+k] = make_float4(w[k].x,w[k].y,w[k].z,0.f);
+          slotPrim[slot] = make_int2(prim.geomID,prim.primID);
+          vec3f l[3];
+          for (int k=0;k<3;k++) l[k] = (w[k]-center)*scale;
+          for (int e=0;e<3;e++) {
+            const vec3f a = l[e], b = l[(e+1)%3];
+            const vec3f D = b-a, M = cross(a,b);
+            maxM = max(maxM,length(M));
+            maxD = max(maxD,length(D));
+            float *c = cols[warp][s][e];
+            c[0]=M.x; c[1]=M.y; c[2]=M.z; c[3]=D.x; c[4]=D.y; c[5]=D.z;
+            c[6]=0.f; c[7]=(e==0)?1.f:((e==1)?-1.f:0.f);
+          }
+        } else {
+          // padding slot: bias makes it a guaranteed miss (sides 1,-1,0)
+          for (int k=0;k<3;k++) triV[slot*3+k] = make_float4(0.f,0.f,0.f,0.f);
+          slotPrim[slot] = make_int2(-1,-1);
+          for (int e=0;e<3;e++) {
+            const float bias = (e==0)?1.f:((e==1)?-1.f:0.f);
+            float *c = cols[warp][s][e];
+            for (int q=0;q<6;q++) c[q] = 0.f;
+            c[6] = bias; c[7] = bias;
+          }
+        }
+      }
+      for (int o=16;o>0;o>>=1) {
+        maxM = max(maxM,__shfl_xor_sync(0xffffffffu,maxM,o));
+        maxD = max(maxD,__shfl_xor_sync(0xffffffffu,maxD,o));
+      }
+      __syncwarp();
+      // B fragments (m16n8k8, col-major): lane (g,t) holds col[tri g][2t,2t+1]
+      uint32_t *f = frag + (size_t)cid*CLUSTER_GROUPS*96;
+      const int g = lane>>2, t = lane&3;
+      for (int j=0;j<numGroups;j++)
+        for (int e=0;e<3;e++) {
+          const float *c = cols[warp][j*8+g][e];
+          f[(j*3+e)*32+lane] = packHalf2(c[2*t],c[2*t+1]);
+        }
+      if (lane == 0) {
+        ClusterHeader hdr;
+        hdr.center    = center;
+        hdr.scale     = scale;
+        hdr.numTris   = count;
+        hdr.slotOfs   = cid*CLUSTER_SIZE;
+        // FP16 input rounding: |err| <~ 2*2^-11*(|d||M| + |m||D|) with
+        // |d| = 1 and |m| <~ 2 for rays reaching the box; 4x safety
+        hdr.eps = epsScale*(4.f*2.f*4.8828125e-4f*(maxM+2.f*maxD)+1e-6f);
+        // FP32: o_local = (o-c)*s has error ~2R*2^-24 at distance R, and
+        // the moment o_local x d inherits it: |ds| <~ 4R*2^-24*|D|; the
+        // exact test's own decision band is of the same order; 16x
+        // safety on the sum
+        hdr.epsPerDist = epsScale*(16.f*8.f*5.9604645e-8f*maxD);
+        headers[cid] = hdr;
+        nodes[ni].admin.offset = cid;
+      }
+    }
+
+    void TrianglesGeomGroup::freeClusterBLAS()
+    {
+      SetActiveGPU forDuration(device);
+      if (clusters.nodes)    BARNEY_CUDA_CALL_NOTHROW(Free((void*)clusters.nodes));
+      if (clusters.headers)  BARNEY_CUDA_CALL_NOTHROW(Free((void*)clusters.headers));
+      if (clusters.frag)     BARNEY_CUDA_CALL_NOTHROW(Free((void*)clusters.frag));
+      if (clusters.triV)     BARNEY_CUDA_CALL_NOTHROW(Free((void*)clusters.triV));
+      if (clusters.slotPrim) BARNEY_CUDA_CALL_NOTHROW(Free((void*)clusters.slotPrim));
+      clusters = {};
+    }
+
+    TrianglesGeomGroup::~TrianglesGeomGroup()
+    { freeClusterBLAS(); }
+
+    void TrianglesGeomGroup::buildClusterBLAS(const box3f *primBounds)
+    {
+      freeClusterBLAS();
+      if (numPrims == 0) return;
+      // SAH binary BVH with leaves of up to CLUSTER_SIZE triangles
+      cuBQL::bvh3f cbvh;
+      cuBQL::BuildConfig cfg;
+      cfg.maxAllowedLeafSize = CLUSTER_SIZE;
+      cfg.makeLeafThreshold  = CLUSTER_SIZE;
+      cuBQL::DeviceMemoryResource memResource;
+      cuBQL::cuda::sahBuilder(cbvh,
+                              (const cuBQL::box_t<float,3>*)primBounds,
+                              numPrims,cfg,device->stream,memResource);
+      device->sync();
+      const int numNodes = (int)cbvh.numNodes;
+
+      // leaves -> cluster indices
+      uint32_t *flags = 0, *clusterOfNode = 0;
+      BARNEY_CUDA_CALL(Malloc((void**)&flags,numNodes*sizeof(uint32_t)));
+      BARNEY_CUDA_CALL(Malloc((void**)&clusterOfNode,numNodes*sizeof(uint32_t)));
+      k_markClusterLeaves<<<divRoundUp(numNodes,256),256,0,device->stream>>>
+        (cbvh.nodes,numNodes,flags);
+      void *tmp = 0; size_t tmpBytes = 0;
+      cub::DeviceScan::ExclusiveSum(tmp,tmpBytes,flags,clusterOfNode,numNodes,device->stream);
+      BARNEY_CUDA_CALL(Malloc(&tmp,tmpBytes));
+      cub::DeviceScan::ExclusiveSum(tmp,tmpBytes,flags,clusterOfNode,numNodes,device->stream);
+      uint32_t lastFlag = 0, lastIdx = 0;
+      BARNEY_CUDA_CALL(Memcpy(&lastFlag,flags+numNodes-1,sizeof(uint32_t),cudaMemcpyDefault));
+      BARNEY_CUDA_CALL(Memcpy(&lastIdx,clusterOfNode+numNodes-1,sizeof(uint32_t),cudaMemcpyDefault));
+      const int numClusters = (int)(lastIdx+lastFlag);
+
+      // our own copy of the nodes (leaf offsets get remapped)
+      cuBQL::bvh3f::Node *nodes = 0;
+      ClusterHeader *headers = 0;
+      uint32_t *frag = 0;
+      float4 *triV = 0;
+      int2 *slotPrim = 0;
+      BARNEY_CUDA_CALL(Malloc((void**)&nodes,numNodes*sizeof(*nodes)));
+      BARNEY_CUDA_CALL(Memcpy(nodes,cbvh.nodes,numNodes*sizeof(*nodes),cudaMemcpyDefault));
+      BARNEY_CUDA_CALL(Malloc((void**)&headers,numClusters*sizeof(*headers)));
+      BARNEY_CUDA_CALL(Malloc((void**)&frag,
+                              (size_t)numClusters*CLUSTER_GROUPS*96*sizeof(*frag)));
+      BARNEY_CUDA_CALL(Malloc((void**)&triV,
+                              (size_t)numClusters*CLUSTER_SIZE*3*sizeof(*triV)));
+      BARNEY_CUDA_CALL(Malloc((void**)&slotPrim,
+                              (size_t)numClusters*CLUSTER_SIZE*sizeof(*slotPrim)));
+      k_buildClusters
+        <<<divRoundUp(numNodes,(int)CB_WARPS),32*CB_WARPS,0,device->stream>>>
+        (nodes,numNodes,cbvh.primIDs,clusterOfNode,prims,sbt,sbtEntrySize,
+         headers,frag,triV,slotPrim,
+         // debug knob for precision studies (margin multiplier)
+         getenv("BARNEY_TC_EPS_SCALE") ? (float)atof(getenv("BARNEY_TC_EPS_SCALE")) : 1.f);
+      device->sync();
+      BARNEY_CUDA_CALL(Free(flags));
+      BARNEY_CUDA_CALL(Free(clusterOfNode));
+      BARNEY_CUDA_CALL(Free(tmp));
+      cuBQL::cuda::free(cbvh,device->stream,memResource);
+      device->sync();
+
+      clusters.nodes       = nodes;
+      clusters.headers     = headers;
+      clusters.frag        = frag;
+      clusters.triV        = triV;
+      clusters.slotPrim    = slotPrim;
+      clusters.numClusters = numClusters;
+    }
+
     void TrianglesGeomGroup::buildAccel() 
     {
       BARNEY_CUDA_SYNC_CHECK();
@@ -403,6 +605,12 @@ namespace BARNEY_NS {
 # endif
       device->sync();
 #endif
+      // tensor-core cluster BLAS: needs the per-prim bounds and the prims
+      // in their original order, so build it before both go away
+      if (device->buildClusterBLAS)
+        buildClusterBLAS(primBounds);
+      else
+        freeClusterBLAS();
       BARNEY_CUDA_CALL(Free(primBounds));
       
       // ------------------------------------------------------------------
@@ -598,6 +806,7 @@ namespace BARNEY_NS {
       record.sbt = sbt;
       record.prims = prims;
       record.bvhNodes = bvhNodes;
+      record.clusters = clusters;
       return record;
     }
     
@@ -609,6 +818,7 @@ namespace BARNEY_NS {
       record.sbt = sbt;
       record.prims = prims;
       record.bvhNodes = bvhNodes;
+      record.clusters = {};
       return record;
     }
 

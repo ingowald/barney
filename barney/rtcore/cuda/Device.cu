@@ -23,23 +23,23 @@ namespace BARNEY_NS {
     
     Device::~Device()
     {
-      if (traceScratch) {
-        SetActiveGPU forDuration(this);
-        BARNEY_CUDA_CALL_NOTHROW(Free(traceScratch));
-      }
+      SetActiveGPU forDuration(this);
+      for (int i=0;i<NUM_TRACE_SCRATCH;i++)
+        if (traceScratch[i])
+          BARNEY_CUDA_CALL_NOTHROW(Free(traceScratch[i]));
     }
 
-    void *Device::getTraceScratch(size_t numBytes)
+    void *Device::getTraceScratch(size_t numBytes, int slot)
     {
-      if (numBytes > traceScratchBytes) {
+      if (numBytes > traceScratchBytes[slot]) {
         SetActiveGPU forDuration(this);
         // pending kernels on our stream may still use the old buffer
         BARNEY_CUDA_CALL(StreamSynchronize(stream));
-        if (traceScratch) BARNEY_CUDA_CALL(Free(traceScratch));
-        BARNEY_CUDA_CALL(Malloc(&traceScratch, numBytes));
-        traceScratchBytes = numBytes;
+        if (traceScratch[slot]) BARNEY_CUDA_CALL(Free(traceScratch[slot]));
+        BARNEY_CUDA_CALL(Malloc(&traceScratch[slot], numBytes));
+        traceScratchBytes[slot] = numBytes;
       }
-      return traceScratch;
+      return traceScratch[slot];
     }
     
     std::string Device::toString() const

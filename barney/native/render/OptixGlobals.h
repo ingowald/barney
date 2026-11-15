@@ -65,6 +65,9 @@ namespace BARNEY_NS {
           3 = split, triangles-only traverse kernel. See
           Context::traceRaysLocally and ModelSlot::splitTraceMode */
       int              splitTrace = 0;
+      /*! split modes 1/3/6 (opaque, no cut plane, no volumes): shadow
+          rays may stop at their first hit */
+      int              shadowAnyHit = 0;
     };
 
 #if BARNEY_DEVICE_PROGRAM

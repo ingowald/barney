@@ -166,6 +166,9 @@ namespace BARNEY_NS {
       };
       int        traceMode  = 0;
       HitRecord *hitRecords = 0;
+      /*! split trace: stop traversal at the first accepted hit (set per
+          ray by the renderer for occlusion-only rays in opaque worlds) */
+      bool       terminateOnHit = false;
     };
 
   }

@@ -69,6 +69,11 @@ namespace BARNEY_NS {
         std::vector<Device *> devicesForThisLDG;
         for (auto gpuID : ldgSpec.gpuIDs) {
           rtc::Device *rtc = new rtc::Device(gpuID);
+#if BARNEY_RTC_CUDA
+          // tensor-core trace (BARNEY_CONFIG=tcTrace=on) needs cluster
+          // BLASes, built alongside the regular triangle BVHs
+          rtc->buildClusterBLAS = FromEnv::enabled("tcTrace");
+#endif
           int localDeviceRank = (int)allLocalDevices.size();
           Device *device 
             = new Device(rtc,topo.get(),localDeviceRank);
@@ -163,6 +168,7 @@ namespace BARNEY_NS {
             std::cout << "-------------------- new generation " << generation << " ----------------------" << std::endl;
 
           bool needHitIDs = fb->needHitIDs() && (generation==0);
+          currentGeneration = generation;
           uint32_t rngSeed = fb->accumID*16+generation;
           traceRaysGlobally(model,rngSeed,needHitIDs);
 

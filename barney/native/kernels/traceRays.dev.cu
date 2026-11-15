@@ -22,6 +22,31 @@ namespace BARNEY_NS {
 #if RTC_DEVICE_CODE
       inline __rtc_device static 
       void run(rtc::TraceInterface &ti);
+
+      /*! packet kernels (split mode 6): the ray of queue slot 'rayID',
+          set up exactly as run() sets it up; false if out of range
+          (accel is always set) */
+      inline __rtc_device static
+      bool getRay(rtc::TraceInterface &ti, int rayID,
+                  rtc::AccelHandle &accel, vec3f &org, vec3f &dir,
+                  float &t0, float &t1, bool &terminateOnHit,
+                  int &recordIdx)
+      {
+        auto &lp = OptixGlobals::get(ti);
+        accel = lp.accel;
+        if (rayID >= lp.numRays) return false;
+        recordIdx = rayID;
+        const Ray &ray = lp.rays[rayID];
+        dir = ray.dir;
+        if (dir.x == 0.f) dir.x = 1e-6f;
+        if (dir.y == 0.f) dir.y = 1e-6f;
+        if (dir.z == 0.f) dir.z = 1e-6f;
+        org = ray.org;
+        t0 = 0.f;
+        t1 = ray.tMax;
+        terminateOnHit = lp.shadowAnyHit && ray.isShadowRay;
+        return true;
+      }
 #endif
     };
 
@@ -46,6 +71,9 @@ namespace BARNEY_NS {
       if (dir.y == 0.f) dir.y = 1e-6f;
       if (dir.z == 0.f) dir.z = 1e-6f;
 #if BARNEY_RTC_CUDA
+      // shadow rays only ask "anything in the way?": in opaque worlds the
+      // first hit answers that (Bounce.h only tests !hadHit())
+      ti.terminateOnHit = lp.shadowAnyHit && ray.isShadowRay;
       ti.template traceRayT<SplitTraceDispatch>(lp.accel,
 #else
       ti.traceRay(lp.accel,

@@ -55,9 +55,13 @@ namespace BARNEY_NS {
 
       /*! device-resident scratch for the split trace path's per-ray hit
           records; grows on demand, never shrinks, freed with the device */
-      void *getTraceScratch(size_t numBytes);
-      void  *traceScratch      = 0;
-      size_t traceScratchBytes = 0;
+      void *getTraceScratch(size_t numBytes, int slot = 0);
+      /*! build tensor-core cluster BLASes for triangle groups (needed by
+          split trace mode 6); set by the renderer before any build */
+      bool buildClusterBLAS = false;
+      enum { NUM_TRACE_SCRATCH = 3 };
+      void  *traceScratch[NUM_TRACE_SCRATCH]      = {};
+      size_t traceScratchBytes[NUM_TRACE_SCRATCH] = {};
     };
 
     struct Denoiser

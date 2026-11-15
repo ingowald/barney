@@ -15,6 +15,7 @@
 namespace BARNEY_NS {
   namespace native {
 
+
 // #define PROFILE 1
     
     void Context::traceRaysLocally(GlobalModel *globalModel,
@@ -70,6 +71,22 @@ namespace BARNEY_NS {
               = FromEnv::explicitlyDisabled("splitTrace")
               ? 0
               : model->splitTraceMode(cutPlaneActive);
+            // tensor-core packet kernel (opaque triangles-only worlds) for
+            // camera rays: generateRays appends a 32-pixel tile row per
+            // warp, so 32 consecutive queue entries are coherent. Later
+            // generations interleave shadow and diffuse rays in chunks not
+            // aligned to warps; a per-warp packet/SIMT switch there was
+            // slower than m3 (and its fallback slowed m6 by 18%).
+            if (dd.splitTrace == 3 && currentGeneration == 0
+                && FromEnv::enabled("tcTrace"))
+              dd.splitTrace = 6;
+            // opaque, unfiltered, volume-free worlds: a shadow ray's first
+            // hit decides occlusion (any-hit). Modes 4/5 keep closest-hit
+            // (stochastic coverage and volume RNG depend on traversal).
+            dd.shadowAnyHit
+              = (dd.splitTrace == 1 || dd.splitTrace == 3
+                 || dd.splitTrace == 6)
+              && !FromEnv::explicitlyDisabled("shadowAnyHit");
           }
 
           if (FromEnv::logQueues) {

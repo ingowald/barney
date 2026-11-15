@@ -17,6 +17,7 @@
 #include <cuBQL/queries/triangleData/Triangle.h>
 #include <cuBQL/queries/triangleData/math/rayTriangleIntersections.h>
 #include <cuBQL/traversal/rayQueries.h>
+#include "rtcore/cuda/TCTrace.h"
 
 namespace BARNEY_NS {
   namespace rtc {
@@ -54,7 +55,8 @@ namespace BARNEY_NS {
                             float t0,
                             float t1,
                             TraceInterface::HitRecord *hitRecords,
-                            int rayIdx)
+                            int rayIdx,
+                            bool terminateOnHit)
     {
       using Triangle3f = cuBQL::triangle_t<float>;
       using RayTriangleIntersection = cuBQL::RayTriangleIntersection_t<float>;
@@ -99,7 +101,8 @@ namespace BARNEY_NS {
         h.geomID = prim.geomID;
         h.instID = instID;
         h.triangleBarycentrics = vec2f(isec.u,isec.v);
-        return h.tMax;
+        // occlusion-only ray: any hit will do, cull everything else
+        return terminateOnHit ? -1.f : h.tMax;
       };
       auto enterBlas = [&](cuBQL::ray3f &out_ray,
                            cuBQL::bvh3f &out_bvh,
@@ -142,7 +145,8 @@ namespace BARNEY_NS {
       if (mode == 3) {
         traceTrianglesOnly(_world,org,dir,t0,t1,hitRecords,
                            getLaunchIndex().x
-                           + getLaunchDims().x * getLaunchIndex().y);
+                           + getLaunchDims().x * getLaunchIndex().y,
+                           terminateOnHit);
         return;
       }
       const bool traverseOnly
@@ -273,6 +277,8 @@ namespace BARNEY_NS {
           accepted.instID = current.instID;
           accepted.triangleBarycentrics = current.triangleBarycentrics;
           acceptedSBT = header;
+          // occlusion-only ray (split modes only): any hit will do
+          if (traverseOnly && terminateOnHit) return -1.f;
         }
         return accepted.tMax;
       };
@@ -406,7 +412,23 @@ namespace BARNEY_NS {
   __global__ BOUNDS                                             \
   void rtc_cuda_run_##name##_m##M(rtc::TraceInterface ti);
 #endif
+/* mode 6: tensor-core packet kernel; 1D launch so that a warp is 32
+   consecutive rays of the queue (Class::getRay supplies them) */
+#if RTC_DEVICE_CODE
+# define RTC_CUDA_TCKERNEL(name,Class)                          \
+  __global__ __launch_bounds__(32*rtc::tc::WARPS)               \
+  void rtc_cuda_run_##name##_m6(rtc::TraceInterface ti)         \
+  {                                                             \
+    ti.traceMode = 6;                                           \
+    rtc::tc::traceKernel<Class>(ti);                            \
+  }
+#else
+# define RTC_CUDA_TCKERNEL(name,Class)                          \
+  __global__ __launch_bounds__(32*rtc::tc::WARPS)               \
+  void rtc_cuda_run_##name##_m6(rtc::TraceInterface ti);
+#endif
 #define RTC_CUDA_TRACEKERNEL(name,Class)                        \
+  RTC_CUDA_TCKERNEL(name,Class)                                 \
   RTC_CUDA_TRACEKERNEL_M(name,Class,0,)                         \
   RTC_CUDA_TRACEKERNEL_M(name,Class,1,RTC_CUDA_TRAVERSE_BOUNDS_USER) \
   RTC_CUDA_TRACEKERNEL_M(name,Class,2,)                         \
@@ -418,7 +440,8 @@ namespace BARNEY_NS {
    launch: 0 = legacy kernel (m0); 1 = split pair m1 + m2; 3 = split pair
    with the triangles-only traverse kernel, m3 + m2; 4 = split pair with
    the filtering traverse kernel (cut plane / coverage), m4 + m2; 5 = like
-   4 plus macro-cell volumes, m5 + m2 */
+   4 plus macro-cell volumes, m5 + m2; 6 = tensor-core packet kernel for
+   coherent rays in triangles-only worlds, m6 + m2 */
 #define RTC_CUDA_TRACE_LAUNCH(name,Class,nb,bs,device,ti,h_lpData)     \
   {                                                                     \
     const dim3 _nb{(unsigned)nb.x,(unsigned)nb.y,1u};                   \
@@ -428,7 +451,11 @@ namespace BARNEY_NS {
       const size_t n = (size_t)_nb.x*_bs.x*_nb.y*_bs.y;                 \
       ti.hitRecords = (rtc::TraceInterface::HitRecord *)                \
         device->getTraceScratch(n*sizeof(rtc::TraceInterface::HitRecord)); \
-      if (_split == 3)                                                  \
+      if (_split == 6)                                                  \
+        rtc_cuda_run_##name##_m6                                        \
+          <<<(unsigned)(n/(32*rtc::tc::WARPS)),32*rtc::tc::WARPS,       \
+          0,device->stream>>>(ti);                                      \
+      else if (_split == 3)                                             \
         rtc_cuda_run_##name##_m3<<<_nb,_bs,0,device->stream>>>(ti);     \
       else if (_split == 4)                                             \
         rtc_cuda_run_##name##_m4<<<_nb,_bs,0,device->stream>>>(ti);     \

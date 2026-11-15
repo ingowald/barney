@@ -75,14 +75,23 @@ namespace BARNEY_NS {
       // if (tileID == 0 && lPixelID == 0)
       //   printf("pixel 0/0, accum %i\n",accumID);
 
+      // Each warp of the tile covers an 8x4 pixel block (instead of a
+      // 32x1 row): rays are appended per warp, so 32 consecutive queue
+      // entries are a compact screen-space block -- coherent packets for
+      // the tensor-core trace kernel and less divergence elsewhere.
+      // Pixels, seeds and pixelIDs are unchanged; only queue order is.
+      static_assert(tileSize == 32, "8x4 warp blocks assume 32x32 tiles");
+      const int warpInTile = lPixelID / 32, laneInWarp = lPixelID % 32;
+      const int lx = (warpInTile % 4) * 8 + (laneInWarp % 8);
+      const int ly = (warpInTile / 4) * 4 + (laneInWarp / 8);
       vec2i tileOffset = tileDescs[tileID].lower;
-      int ix = (lPixelID % tileSize) + tileOffset.x;
-      int iy = (lPixelID / tileSize) + tileOffset.y;
+      int ix = lx + tileOffset.x;
+      int iy = ly + tileOffset.y;
 
       Ray ray;
       PathState state;
       state.misWeight = 0.f;
-      state.pixelID = tileID * (tileSize*tileSize) + rt.getThreadIdx().x;
+      state.pixelID = tileID * (tileSize*tileSize) + ly*tileSize + lx;
       Random rand(unsigned(ix+fbSize.x*accumID),
                   unsigned(iy+fbSize.y*accumID));
       ray.rngSeed.seed(ix+accumID*fbSize.x,iy);
