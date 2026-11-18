@@ -21,6 +21,8 @@ namespace BARNEY_NS {
       float    misWeight;
       int      numDiffuseBounces;
       int      numVolumeBounces;
+      /*! pad to 32 bytes: queue entries move as two 16-byte vectors */
+      int32_t  pad_ = 0;
     };
 
     struct RayOnly {
@@ -111,7 +113,50 @@ namespace BARNEY_NS {
       };
     };
   
+#ifndef BARNEY_VEC_QUEUE
+# define BARNEY_VEC_QUEUE 1
+#endif
 #if RTC_DEVICE_CODE
+    /*! whole-struct queue I/O as 16-byte vectors (Ray = 144 B, PathState
+        = 32 B, HitIDs = 16 B; queue arrays are cudaMalloc'ed, so every
+        element is 16-byte aligned). Field-by-field copies were dozens of
+        4/2-byte loads and stores per ray and saturated the LSU queue. */
+    template<typename T>
+    __rtc_device __forceinline__ void storeVec(T *dst, const T &v)
+    {
+      static_assert(sizeof(T) % 16 == 0, "storeVec needs a 16-byte multiple");
+      constexpr int N = sizeof(T)/16;
+      uint4 tmp[N];
+      memcpy(tmp,&v,sizeof(T));
+      uint4 *d = (uint4 *)__builtin_assume_aligned(dst,16);
+#pragma unroll
+      for (int i = 0; i < N; i++) d[i] = tmp[i];
+    }
+    template<typename T>
+    __rtc_device __forceinline__ T loadVec(const T *src)
+    {
+      static_assert(sizeof(T) % 16 == 0, "loadVec needs a 16-byte multiple");
+      constexpr int N = sizeof(T)/16;
+      uint4 tmp[N];
+      const uint4 *s = (const uint4 *)__builtin_assume_aligned(src,16);
+#pragma unroll
+      for (int i = 0; i < N; i++) tmp[i] = s[i];
+      T v;
+      memcpy(&v,tmp,sizeof(T));
+      return v;
+    }
+    /*! queue append with one atomic per warp (lane order kept) */
+    __rtc_device __forceinline__ int warpAppend(int *counter)
+    {
+      const unsigned mask = __activemask();
+      const int lane = threadIdx.x & 31;
+      const int leader = __ffs(mask) - 1;
+      int base = 0;
+      if (lane == leader) base = atomicAdd(counter,__popc(mask));
+      base = __shfl_sync(mask,base,leader);
+      return base + __popc(mask & ((1u << lane) - 1));
+    }
+
     inline __rtc_device PackedBSDF Ray::getBSDF() const
     {
       return PackedBSDF((PackedBSDF::Type)bsdfType,hitBSDF);
@@ -121,6 +166,35 @@ namespace BARNEY_NS {
                                        const PackedBSDF &packedBSDF,
                                        vec3f geometricNormal)
     {
+#ifndef BARNEY_VEC_SETHIT
+# define BARNEY_VEC_SETHIT 1
+#endif
+#if BARNEY_RTC_CUDA && BARNEY_VEC_SETHIT
+      /* hit fields live in [32, 144): read-modify-write that tail as 7
+         16-byte vectors (keeps the flag bits and rngSeed bytes) */
+      constexpr size_t B = 32, E = sizeof(Ray);
+      if constexpr (offsetof(Ray,P) >= B && E % 16 == 0) {
+        constexpr int NV = (E-B)/16;
+        uint4 tail[NV];
+        const uint4 *src = (const uint4 *)__builtin_assume_aligned((uint8_t *)this + B,16);
+#pragma unroll
+        for (int i = 0; i < NV; i++) tail[i] = src[i];
+        Ray r;
+        memcpy((uint8_t *)&r + B,tail,E-B);
+        r.packNormal(N);
+        const vec3f ng = normalizeSurfaceNormal(geometricNormal);
+        r.geometricNormal = dot(ng,ng) > 0.f ? ng : normalizeSurfaceNormal(N);
+        r.hitBSDF  = packedBSDF.data;
+        r.bsdfType = packedBSDF.type;
+        r.P        = P;
+        memcpy(tail,(uint8_t *)&r + B,E-B);
+        uint4 *dst = (uint4 *)__builtin_assume_aligned((uint8_t *)this + B,16);
+#pragma unroll
+        for (int i = 0; i < NV; i++) dst[i] = tail[i];
+        this->tMax = t;
+        return;
+      }
+#endif
       this->packNormal(N);
       const vec3f ng = normalizeSurfaceNormal(geometricNormal);
       this->geometricNormal = dot(ng,ng) > 0.f

@@ -59,6 +59,17 @@ namespace BARNEY_NS {
       /*! build tensor-core cluster BLASes for triangle groups (needed by
           split trace mode 6); set by the renderer before any build */
       bool buildClusterBLAS = false;
+      /*! gather triangle vertices into BVH prim order (one contiguous
+          48-byte record per triangle) so leaf tests skip the prim ->
+          SBT -> index -> vertex chain */
+      bool buildTriangleSoup = true;
+      /*! 4-wide BVH for the triangles-only traverse kernel (needs the soup) */
+      bool buildWideBVH = true;
+      /*! SAH-optimal collapse of triangle BLASes into the 4-wide BVH
+          (else the greedy largest-area collapse) */
+      bool wideSAH = true;
+      /*! SAH instead of spatial-median builds for triangle BVHs */
+      bool triangleSAH = false;
       enum { NUM_TRACE_SCRATCH = 3 };
       void  *traceScratch[NUM_TRACE_SCRATCH]      = {};
       size_t traceScratchBytes[NUM_TRACE_SCRATCH] = {};
@@ -81,6 +92,8 @@ namespace BARNEY_NS {
     };
 
     rtc::AccelHandle getAccelHandle(Group *ig);
+    /*! instance group whose BLASes all have 4-wide BVHs (WideBVH.h) */
+    bool allBlasWide(Group *ig);
   }
 }
 

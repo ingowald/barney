@@ -14,7 +14,16 @@
 namespace BARNEY_NS {
 namespace native {
 
-__rtc_global void _shadeRays(const rtc::ComputeInterface &rt,
+/* register cap (CUDA): 174 regs left it at 11% occupancy, latency-bound */
+#if BARNEY_RTC_CUDA
+# ifndef BARNEY_SHADE_MIN_BLOCKS
+#  define BARNEY_SHADE_MIN_BLOCKS 1
+# endif
+# define BARNEY_SHADE_BOUNDS __launch_bounds__(128,BARNEY_SHADE_MIN_BLOCKS)
+#else
+# define BARNEY_SHADE_BOUNDS
+#endif
+__rtc_global BARNEY_SHADE_BOUNDS void _shadeRays(const rtc::ComputeInterface &rt,
     World::DD world,
     Renderer::DD renderer,
     Camera::DD camera,
@@ -34,8 +43,13 @@ __rtc_global void _shadeRays(const rtc::ComputeInterface &rt,
   const int tid = rt.getThreadIdx().x + rt.getBlockIdx().x * rt.getBlockDim().x;
   if (tid >= numRays)
     return;
+#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
+  Ray ray = loadVec(readQueue.rays+tid);
+  PathState state = loadVec(readQueue.states+tid);
+#else
   Ray ray = readQueue.rays[tid];
   PathState state = readQueue.states[tid];
+#endif
   const float alpha =
       generation == 0 ? (ray.hadHit() ? 1.f : ray.missColor.w) : 0.f;
   const float incomingZ = ray.tMax;
@@ -56,6 +70,21 @@ __rtc_global void _shadeRays(const rtc::ComputeInterface &rt,
   if (ray.crosshair && !ray.dbg())
     fragment = vec3f(1.f, 0.f, 0.f);
 #endif
+#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
+  // per-thread atomics keep the queue order the trace kernels were tuned
+  // on (warp-aggregated appends regrouped shadow/bounce rays and made the
+  // filtering kernel m4 3% slower on mixed+cut)
+  if (shadowRay.tMax > 0.f) {
+    const int pos = rt.atomicAdd(d_nextWritePos, 1);
+    storeVec(writeQueue.rays+pos,shadowRay);
+    storeVec(writeQueue.states+pos,shadowState);
+  }
+  if (ray.tMax > 0.f) {
+    const int pos = rt.atomicAdd(d_nextWritePos, 1);
+    storeVec(writeQueue.rays+pos,ray);
+    storeVec(writeQueue.states+pos,state);
+  }
+#else
   if (shadowRay.tMax > 0.f) {
     const int pos = rt.atomicAdd(d_nextWritePos, 1);
     writeQueue.rays[pos] = shadowRay;
@@ -66,6 +95,7 @@ __rtc_global void _shadeRays(const rtc::ComputeInterface &rt,
     writeQueue.rays[pos] = ray;
     writeQueue.states[pos] = state;
   }
+#endif
   const int tileID = int(state.pixelID / pixelsPerTile);
   const int tileOfs = int(state.pixelID % pixelsPerTile);
   vec4f &out = accumTiles[tileID].accum[tileOfs];

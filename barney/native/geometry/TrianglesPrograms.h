@@ -29,7 +29,11 @@ namespace BARNEY_NS {
                    again: it advances the ray's RNG) */
       enum Phase { ALL, FILTER, RESOLVE };
 
-      template<int PHASE>
+      /*! CONST_COVERAGE: FILTER phase may decide constant-coverage
+          materials without building hit attributes (modes 4/13; the
+          volume kernel m5 keeps the plain filter, whose code size it is
+          sensitive to) */
+      template<int PHASE, bool CONST_COVERAGE = false>
       static BARNEY_PROGRAM_INLINE __rtc_device
       void anyHitImpl(rtc::TraceInterface &ti)
       {
@@ -80,8 +84,26 @@ namespace BARNEY_NS {
           // coverage() is identically 1 for opaque materials and then
           // neither rejects nor touches the RNG: accept without computing
           // hit attributes
-          if (world.materials[self.materialID].alphaMode == AlphaMode::Opaque)
+          const DeviceMaterial &mat = world.materials[self.materialID];
+          if (mat.alphaMode == AlphaMode::Opaque)
             return;
+          // constant coverage: the same coin flip as below (same RNG
+          // updates from the object-space hit point) without building
+          // the hit attributes
+          const float cc = CONST_COVERAGE ? constantCoverage(mat) : -1.f;
+          if (CONST_COVERAGE && cc >= 0.f) {
+            if (cc < 1.f) {
+              const vec3i tri = self.indices[primID];
+              const vec3f osP = (1.f-u-v)*self.vertices[tri.x]
+                + u*self.vertices[tri.y] + v*self.vertices[tri.z];
+              ray.rngSeed.next(std::bit_cast<uint32_t>(osP.x));
+              ray.rngSeed.next(std::bit_cast<uint32_t>(osP.y));
+              ray.rngSeed.next(std::bit_cast<uint32_t>(osP.z));
+              Random rng(ray.rngSeed,290374u);
+              if (rng() > cc) ti.ignoreIntersection();
+            }
+            return;
+          }
         }
       
         vec3i triangle = self.indices[primID];
@@ -172,13 +194,83 @@ namespace BARNEY_NS {
       /*! triangles are intersected natively, not dispatched by kind */
       static constexpr int splitTraceKind = 0;
       /*! split trace: shade the recorded (already accepted) closest hit */
-      static inline __rtc_device
+      static BARNEY_PROGRAM_INLINE __rtc_device
       void resolve(rtc::TraceInterface &ti)
       { anyHitImpl<RESOLVE>(ti); }
+      /*! triangles-only resolve kernel (m8): shade a recorded hit
+          without the TraceInterface object (whose escaping address
+          kept all its state in local memory). Same computation as
+          anyHitImpl<RESOLVE>; 'X' maps object space to world space
+          (point/normal/vector), as the TraceInterface transforms do. */
+      template<typename X>
+      static BARNEY_PROGRAM_INLINE __rtc_device
+      void resolveDirect(const OptixGlobals &globals, Ray &ray,
+                         const Triangles::DD &self,
+                         float u, float v, int primID, int instID,
+                         float depth, int rayID, const X &x)
+      {
+        const World::DD &world = globals.world;
+        const bool dbg = false;
+        if (globals.hitIDs) {
+          if (depth < globals.hitIDs[rayID].depth) {
+            globals.hitIDs[rayID].primID = primID;
+            globals.hitIDs[rayID].instID
+              = world.instIDToUserInstID
+              ? world.instIDToUserInstID[instID]
+              : instID;
+            globals.hitIDs[rayID].objID  = self.userID;
+            globals.hitIDs[rayID].depth  = depth;
+          }
+        }
+        const vec3i triangle = self.indices[primID];
+        const vec3f v0 = self.vertices[triangle.x];
+        const vec3f v1 = self.vertices[triangle.y];
+        const vec3f v2 = self.vertices[triangle.z];
+        const vec3f osN = normalize(cross(v1 - v0, v2 - v0));
+        const vec3f osP = (1.f-u-v)*v0 + u*v1 + v*v2;
+
+        HitAttributes hitData;
+        hitData.worldPosition   = x.point(osP);
+        hitData.worldGeometricNormal = normalizeSurfaceNormal(x.normal(osN));
+        hitData.objectPosition  = osP;
+        hitData.objectNormal    = make_vec4f(osN);
+        hitData.primID          = primID;
+        hitData.instID          = instID;
+        hitData.t               = depth;
+        hitData.isShadowRay     = ray.isShadowRay;
+        auto interpolator
+          = [triangle,u,v,primID,dbg](const GeometryAttribute::DD &attrib,
+                                      bool faceVarying) -> vec4f
+          {
+            vec3i indices
+              = faceVarying
+              ? (vec3i(3*primID)+vec3i(0,1,2))
+              : triangle;
+            const vec4f value_a = attrib.fromArray.valueAt(indices.x,dbg);
+            const vec4f value_b = attrib.fromArray.valueAt(indices.y,dbg);
+            const vec4f value_c = attrib.fromArray.valueAt(indices.z,dbg);
+            return (1.f-u-v)*value_a + u*value_b + v*value_c;
+          };
+        self.setHitAttributes(hitData,interpolator,world,dbg);
+        hitData.worldShadingNormal
+          = normalizeSurfaceNormal(x.normal((const vec3f&)hitData.objectNormal));
+        if (hitData.objectTangent.w != 0.f) {
+          const vec3f wt = x.vector((const vec3f &)hitData.objectTangent);
+          const float handedness = (hitData.objectTangent.w < 0.f) ? -1.f : 1.f;
+          hitData.worldTangent = make_vec4f(wt);
+          hitData.worldTangent.w = handedness * world.instanceOrientations[instID];
+        }
+        world.materials[self.materialID].setHit(ray,hitData,world.samplers,dbg);
+      }
+
       /*! split trace (filtering kernel): accept/reject a candidate */
       static inline __rtc_device
       void filter(rtc::TraceInterface &ti)
       { anyHitImpl<FILTER>(ti); }
+      /*! filter with the constant-coverage fast path (modes 4, 13) */
+      static inline __rtc_device
+      void filterFast(rtc::TraceInterface &ti)
+      { anyHitImpl<FILTER,true>(ti); }
 #endif
 #endif
     };

@@ -117,6 +117,11 @@ namespace BARNEY_NS {
     
       /*! lower-left pixel coordinate for given tile ... */
       TileDesc          *tileDescs     = 0;
+      /*! generateRays launch order: block b generates tile slot
+          tileLaunchOrder[b] (slots sorted by the Morton code of their
+          tile, so concurrent warps cover nearby screen regions); null
+          = slot order */
+      int               *tileLaunchOrder = 0;
       TileDesc          *appTileDescs  = 0;
       AccumTile         *accumTiles    = 0;
       AccumTile         *appAccumTiles = 0;

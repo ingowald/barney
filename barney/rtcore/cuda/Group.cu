@@ -19,6 +19,7 @@
 #include "cuBQL/builder/cuda.h"
 #include <cub/cub.cuh>
 #include <cuda_fp16.h>
+#include <vector>
 
 namespace BARNEY_NS {
   namespace rtc {
@@ -154,9 +155,11 @@ namespace BARNEY_NS {
       // ------------------------------------------------------------------
       int numInstances = groups.size();
       std::vector<InstanceRecord> h_instances(numInstances);
+      allWide = numInstances > 0;
       for (int instID=0;instID<numInstances;instID++) {
         auto &inst = h_instances[instID];
         inst.group = ((GeomGroup*)groups[instID])->getRecord();
+        if (!inst.group.isTrianglesGroup || !inst.group.wide4) allWide = false;
         inst.worldToObjectXfm = rcp(xfms[instID]);
         inst.objectToWorldXfm = xfms[instID];
         inst.ID = instanceIDs.empty()?instID:instanceIDs[instID];
@@ -390,8 +393,424 @@ namespace BARNEY_NS {
       clusters = {};
     }
 
+    /*! one level of the binary -> 4-wide BVH collapse (GPU, BFS): wide
+        node i of this level takes binary treelet rootsIn[i]'s children,
+        repeatedly opening the inner child with the largest surface area
+        until it has 4. Inner children get the next level's slots
+        (nextBase + k), leaves keep their binary prim range. */
+    __device__ inline float pow2f(int e) { return __int_as_float((e+127) << 23); }
+
+    /*! quantize one wide node's children (outward, verified with the
+        exact decode used in traversal) */
+    __device__ inline void quantize(WideNode4Q &q, const WideNode4 &w,
+                                    const cuBQL::box3f &U, int nc, int *err)
+    {
+      const float ulo[3] = { U.lower.x, U.lower.y, U.lower.z };
+      const float uhi[3] = { U.upper.x, U.upper.y, U.upper.z };
+      for (int a = 0; a < 3; a++) {
+        q.origin[a] = ulo[a];
+        const float ext = fmaxf(uhi[a]-ulo[a],1e-30f);
+        int e; frexpf(ext/255.f,&e); // ext/255 < 2^e
+        e = max(e,-126);
+        while (true) {
+          const float s = pow2f(e);
+          bool ok = true;
+          for (int k = 0; k < nc && ok; k++) {
+            float lq = floorf((w.lo[a][k]-ulo[a])/s);
+            float hq = ceilf ((w.hi[a][k]-ulo[a])/s);
+            lq = fmaxf(lq,0.f);
+            while (lq > 0.f && fmaf(lq,s,ulo[a]) > w.lo[a][k]) lq -= 1.f;
+            while (fmaf(hq,s,ulo[a]) < w.hi[a][k]) hq += 1.f;
+            if (fmaf(lq,s,ulo[a]) > w.lo[a][k] || hq > 255.f) { ok = false; break; }
+            q.lo[a][k] = (uint8_t)lq; q.hi[a][k] = (uint8_t)hq;
+          }
+          if (ok) break;
+          if (++e > 127) { *err = 1; break; }
+        }
+        q.exp[a] = (int8_t)max(-127,min(127,e));
+        for (int k = nc; k < 4; k++) { q.lo[a][k] = 0; q.hi[a][k] = 0; }
+      }
+      q.pad0 = 0;
+      for (int k = 0; k < 4; k++) q.ref[k] = w.ref[k];
+      q.pad1[0] = q.pad1[1] = 0;
+    }
+
+    __global__ void k_collapseLevel(const cuBQL::bvh3f::Node *bin,
+                                    WideNode *level,
+                                    const int *rootsIn, int nIn,
+                                    int *rootsOut, int *nOut,
+                                    uint32_t nextBase, int *err)
+    {
+      const int i = threadIdx.x + blockIdx.x*blockDim.x;
+      if (i >= nIn) return;
+      auto area = [&](int n) {
+        const auto &b = bin[n].bounds;
+        const float dx = b.upper.x-b.lower.x, dy = b.upper.y-b.lower.y,
+          dz = b.upper.z-b.lower.z;
+        return dx*dy+dy*dz+dz*dx;
+      };
+      auto isLeaf = [&](int n) { return bin[n].admin.count != 0; };
+      int ch[4], nc = 0;
+      const int b = rootsIn[i];
+      if (isLeaf(b)) ch[nc++] = b;
+      else { ch[nc++] = (int)bin[b].admin.offset; ch[nc++] = (int)bin[b].admin.offset+1; }
+      while (nc < 4) {
+        int best = -1; float bestA = -1.f;
+        for (int k = 0; k < nc; k++)
+          if (!isLeaf(ch[k]) && area(ch[k]) > bestA) { bestA = area(ch[k]); best = k; }
+        if (best < 0) break;
+        const int open = ch[best];
+        ch[best] = (int)bin[open].admin.offset;
+        ch[nc++] = (int)bin[open].admin.offset+1;
+      }
+      WideNode4 node;
+      for (int k = 0; k < 4; k++) {
+        node.pad[k] = 0;
+        if (k >= nc) {
+#if BARNEY_WIDE_QUANT
+          const float E = 0.f;
+#else
+          /* an all-+inf box misses every ray with a finite tmax: in a
+             slab test each axis contributes +inf to tin (direction > 0)
+             or -inf to tout (direction < 0), so the traversal needs no
+             EMPTY compare (refs stay EMPTY for the generic walk) */
+          const float E = __int_as_float(0x7f800000);
+#endif
+          node.lo[0][k] = node.lo[1][k] = node.lo[2][k] = E;
+          node.hi[0][k] = node.hi[1][k] = node.hi[2][k] = E;
+          node.ref[k] = WideNode4::EMPTY;
+          continue;
+        }
+        const auto &n = bin[ch[k]];
+        node.lo[0][k] = n.bounds.lower.x; node.hi[0][k] = n.bounds.upper.x;
+        node.lo[1][k] = n.bounds.lower.y; node.hi[1][k] = n.bounds.upper.y;
+        node.lo[2][k] = n.bounds.lower.z; node.hi[2][k] = n.bounds.upper.z;
+        if (isLeaf(ch[k])) {
+          if (n.admin.count > WideNode4::MAX_LEAF ||
+              n.admin.offset >= (1ull << WideNode4::OFS_BITS)) *err = 1;
+          node.ref[k] = WideNode4::LEAF
+            | ((uint32_t)n.admin.count << WideNode4::OFS_BITS)
+            | ((uint32_t)n.admin.offset & ((1u << WideNode4::OFS_BITS)-1));
+        } else {
+          const int slot = atomicAdd(nOut,1);
+          rootsOut[slot] = ch[k];
+          node.ref[k] = nextBase + (uint32_t)slot;
+        }
+      }
+#if BARNEY_WIDE_QUANT
+      cuBQL::box3f U = bin[b].bounds;
+      WideNode4Q qn;
+      quantize(qn,node,U,nc,err);
+      level[i] = qn;
+#else
+      // bank-swizzled store (see wideSlot): this level starts at
+      // global node index nextBase - nIn
+      const uint32_t gi = nextBase - (uint32_t)nIn + (uint32_t)i;
+      const float4 *src = (const float4 *)&node;
+      float4 *dst = (float4 *)&level[i];
+      for (int c = 0; c < 8; c++)
+        dst[wideSlot16(c,gi)] = src[c];
+#endif
+    }
+
+    /*! SAH-optimal collapse (dynamic program after Ylitie et al. 2017,
+        "Efficient incoherent ray traversal on GPUs through compressed
+        wide BVHs"). Per binary node, C[i-1] = cheapest cover of its
+        subtree with at most i child slots of a wide node, where a slot
+        is a wide node (cost cNode x area plus its own slots), a leaf of
+        the subtree's prims if they are contiguous in BVH order and at
+        most MAX_LEAF (cost (cLeaf + cPrim x prims) x area), or the
+        subtree split further. Bottom-up on the GPU: a thread starts at
+        each binary leaf and the second child to arrive at a parent
+        computes it (as in a bounds refit). Versus the greedy collapse:
+        about 30% fewer wide nodes and 5% less frame time on blobs; the
+        DP adds about 1 ms per 4M-triangle BLAS. */
+    struct WideCosts { float cNode, cLeaf, cPrim; };
+    /*! triangle costs relative to a wide-node visit (measured m3 step
+        costs; frame time is flat for cPrim 0.6..2.0) */
+    static const WideCosts triangleWideCosts = { 1.f, 0.2f, 0.8f };
+    /*! user geometry: every prim is a dispatched intersection program,
+        so leaves are rarely merged (cPrim 1 is slower than the greedy
+        collapse; 2..8 are 0.5-1% faster) */
+    static const WideCosts userWideCosts = { 1.f, 0.2f, 4.f };
+
+    struct alignas(16) WideDP {
+      float    C[4];        // [i-1]: cost with at most i slots
+      uint32_t N, lo, hi;   // prims, prim range [lo,hi) in BVH order
+      uint8_t  k[3];        // [j-2]: left share when j slots are split
+      uint8_t  flags;       // DP_*
+    };
+    static_assert(sizeof(WideDP) == 32, "WideDP layout");
+    enum { DP_LEAF = 1,     // the single-slot cover is a leaf
+           DP_CONTIG = 2,   // prims of the subtree are contiguous
+           DP_SPLIT = 4 };  // << (i-2): C[i-1] splits into children
+
+    __device__ inline float halfArea(const cuBQL::box3f &b)
+    {
+      const float dx = b.upper.x-b.lower.x, dy = b.upper.y-b.lower.y,
+        dz = b.upper.z-b.lower.z;
+      return dx*dy+dy*dz+dz*dx;
+    }
+
+    __global__ void k_wideParents(const cuBQL::bvh3f::Node *bin,
+                                  uint32_t numNodes, uint32_t *parent)
+    {
+      const uint32_t i = threadIdx.x + blockIdx.x*blockDim.x;
+      if (i >= numNodes || bin[i].admin.count != 0) return;
+      const uint32_t c = (uint32_t)bin[i].admin.offset;
+      parent[c] = i; parent[c+1] = i;
+    }
+
+    __device__ inline WideDP ldcgDP(const WideDP *p)
+    {
+      WideDP r;
+      ((uint4 *)&r)[0] = __ldcg((const uint4 *)p);
+      ((uint4 *)&r)[1] = __ldcg((const uint4 *)p + 1);
+      return r;
+    }
+
+    __global__ void k_wideDP(const cuBQL::bvh3f::Node *bin, uint32_t numNodes,
+                             const uint32_t *parent, uint32_t *arrived,
+                             WideDP *dp, WideCosts cost, int *err)
+    {
+      uint32_t n = threadIdx.x + blockIdx.x*blockDim.x;
+      if (n >= numNodes || bin[n].admin.count == 0) return;
+      {
+        const cuBQL::bvh3f::Node &b = bin[n];
+        WideDP I;
+        I.N = (uint32_t)b.admin.count;
+        I.lo = (uint32_t)b.admin.offset; I.hi = I.lo + I.N;
+        if (I.N > WideNode4::MAX_LEAF
+            || b.admin.offset >= (1ull << WideNode4::OFS_BITS)) *err = 1;
+        const float c = halfArea(b.bounds) * (cost.cLeaf + cost.cPrim*I.N);
+        for (int i = 0; i < 4; i++) I.C[i] = c;
+        I.k[0] = I.k[1] = I.k[2] = 0;
+        I.flags = DP_LEAF | DP_CONTIG;
+        dp[n] = I;
+      }
+      while (true) {
+        const uint32_t p = parent[n];
+        if (p == 0xffffffffu) return;
+        __threadfence();
+        if (atomicAdd(&arrived[p],1u) == 0) return; // the sibling finishes p
+        __threadfence();
+        const uint32_t c = (uint32_t)bin[p].admin.offset;
+        const WideDP L = ldcgDP(dp+c), R = ldcgDP(dp+c+1);
+        const float A = halfArea(bin[p].bounds);
+        const float INF = __int_as_float(0x7f800000);
+        WideDP I;
+        I.N = L.N + R.N;
+        I.lo = min(L.lo,R.lo); I.hi = max(L.hi,R.hi);
+        const bool contig = (L.flags & R.flags & DP_CONTIG) && (I.hi - I.lo == I.N);
+        float dist[5] = { INF, INF, INF, INF, INF };
+        I.k[0] = I.k[1] = I.k[2] = 1;
+        for (int j = 2; j <= 4; j++)
+          for (int k = 1; k < j; k++) {
+            const float v = L.C[k-1] + R.C[j-k-1];
+            if (v < dist[j]) { dist[j] = v; I.k[j-2] = (uint8_t)k; }
+          }
+        const float cInner = A*cost.cNode + dist[4];
+        const float cLeaf
+          = (contig && I.N <= WideNode4::MAX_LEAF
+             && I.lo < (1u << WideNode4::OFS_BITS))
+          ? A*(cost.cLeaf + cost.cPrim*I.N) : INF;
+        I.flags = (contig ? DP_CONTIG : 0) | (cLeaf <= cInner ? DP_LEAF : 0);
+        I.C[0] = fminf(cLeaf,cInner);
+        for (int i = 2; i <= 4; i++) {
+          const bool split = dist[i] < I.C[0];
+          if (split) I.flags |= DP_SPLIT << (i-2);
+          I.C[i-1] = split ? dist[i] : I.C[0];
+        }
+        dp[p] = I;
+        n = p;
+      }
+    }
+
+    /*! one level of wide nodes from the DP decisions (as k_collapseLevel) */
+    __global__ void k_wideEmitLevel(const cuBQL::bvh3f::Node *bin,
+                                    const WideDP *dp, WideNode *level,
+                                    const int *rootsIn, int nIn,
+                                    int *rootsOut, int *nOut,
+                                    uint32_t nextBase, bool rootLevel)
+    {
+      const int i = threadIdx.x + blockIdx.x*blockDim.x;
+      if (i >= nIn) return;
+      auto isLeaf = [&](int n) { return bin[n].admin.count != 0; };
+      const int b = rootsIn[i];
+      int slots[4], ns = 0;
+      if (isLeaf(b) || (rootLevel && (dp[b].flags & DP_LEAF))) {
+        slots[ns++] = b;
+      } else {
+        // b is a wide node: split its 4 slots down the DP decisions
+        struct E { int m, i; bool force; } st[8];
+        int sp = 0;
+        st[sp++] = { b, 4, true };
+        while (sp > 0 && ns < 4) {
+          const E e = st[--sp];
+          const uint8_t f = dp[e.m].flags;
+          if (!isLeaf(e.m) && e.i >= 2
+              && (e.force || (f & (DP_SPLIT << (e.i-2))))) {
+            const int k = dp[e.m].k[e.i-2];
+            const int c = (int)bin[e.m].admin.offset;
+            st[sp++] = { c+1, e.i-k, false };
+            st[sp++] = { c,   k,     false };
+          } else
+            slots[ns++] = e.m;
+        }
+      }
+      WideNode4 node;
+      for (int k = 0; k < 4; k++) {
+        node.pad[k] = 0;
+        if (k >= ns) {
+          const float E = __int_as_float(0x7f800000); // always a miss
+          node.lo[0][k] = node.lo[1][k] = node.lo[2][k] = E;
+          node.hi[0][k] = node.hi[1][k] = node.hi[2][k] = E;
+          node.ref[k] = WideNode4::EMPTY;
+          continue;
+        }
+        const int s = slots[k];
+        const auto &bb = bin[s].bounds;
+        node.lo[0][k] = bb.lower.x; node.hi[0][k] = bb.upper.x;
+        node.lo[1][k] = bb.lower.y; node.hi[1][k] = bb.upper.y;
+        node.lo[2][k] = bb.lower.z; node.hi[2][k] = bb.upper.z;
+        if (isLeaf(s) || (dp[s].flags & DP_LEAF)) {
+          node.ref[k] = WideNode4::LEAF
+            | (dp[s].N << WideNode4::OFS_BITS) | dp[s].lo;
+        } else {
+          const int slot = atomicAdd(nOut,1);
+          rootsOut[slot] = s;
+          node.ref[k] = nextBase + (uint32_t)slot;
+        }
+      }
+      const uint32_t gi = nextBase - (uint32_t)nIn + (uint32_t)i;
+      const float4 *src = (const float4 *)&node;
+      float4 *dst = (float4 *)&level[i];
+      for (int c = 0; c < 8; c++)
+        dst[wideSlot16(c,gi)] = src[c];
+    }
+
+    /*! collapse the (device) binary BLAS into a 4-wide BVH on the GPU,
+        level by level; null if a leaf does not fit the ref encoding */
+    void *collapseToWide4(Device *device, const cuBQL::bvh3f::Node *bin,
+                          uint32_t numNodes, const WideCosts *sah = 0)
+    {
+#if BARNEY_WIDE_QUANT
+      sah = 0; // the DP emitter writes plain WideNode4s
+#endif
+      WideDP *dp = 0;
+      if (sah) {
+        uint32_t *parent = 0, *arrived = 0;
+        int *d_err = 0;
+        BARNEY_CUDA_CALL(Malloc((void**)&dp,numNodes*sizeof(WideDP)));
+        BARNEY_CUDA_CALL(Malloc((void**)&parent,numNodes*sizeof(uint32_t)));
+        BARNEY_CUDA_CALL(Malloc((void**)&arrived,numNodes*sizeof(uint32_t)));
+        BARNEY_CUDA_CALL(Malloc((void**)&d_err,sizeof(int)));
+        BARNEY_CUDA_CALL(Memset(parent,0xff,numNodes*sizeof(uint32_t)));
+        BARNEY_CUDA_CALL(Memset(arrived,0,numNodes*sizeof(uint32_t)));
+        BARNEY_CUDA_CALL(Memset(d_err,0,sizeof(int)));
+        k_wideParents<<<divRoundUp((int)numNodes,128),128,0,device->stream>>>
+          (bin,numNodes,parent);
+        k_wideDP<<<divRoundUp((int)numNodes,128),128,0,device->stream>>>
+          (bin,numNodes,parent,arrived,dp,*sah,d_err);
+        int err = 0;
+        BARNEY_CUDA_CALL(MemcpyAsync(&err,d_err,sizeof(int),
+                                     cudaMemcpyDefault,device->stream));
+        device->sync();
+        BARNEY_CUDA_CALL(Free(parent));
+        BARNEY_CUDA_CALL(Free(arrived));
+        BARNEY_CUDA_CALL(Free(d_err));
+        if (err) { BARNEY_CUDA_CALL(Free(dp)); return 0; }
+      }
+      int *roots[2] = { 0, 0 };
+      int *d_nOut = 0, *d_err = 0;
+      BARNEY_CUDA_CALL(Malloc((void**)&roots[0],numNodes*sizeof(int)));
+      BARNEY_CUDA_CALL(Malloc((void**)&roots[1],numNodes*sizeof(int)));
+      BARNEY_CUDA_CALL(Malloc((void**)&d_nOut,sizeof(int)));
+      BARNEY_CUDA_CALL(Malloc((void**)&d_err,sizeof(int)));
+      BARNEY_CUDA_CALL(Memset(d_err,0,sizeof(int)));
+      const int zero = 0;
+      BARNEY_CUDA_CALL(Memcpy(roots[0],&zero,sizeof(int),cudaMemcpyDefault));
+      std::vector<std::pair<WideNode*,int>> levels;
+      int n = 1, cur = 0;
+      uint32_t base = 0;
+      bool ok = true;
+      while (n > 0) {
+        if ((uint64_t)base + n >= WideNode4::EMPTY) { ok = false; break; }
+        WideNode *lvl = 0;
+        BARNEY_CUDA_CALL(Malloc((void**)&lvl,n*sizeof(WideNode)));
+        BARNEY_CUDA_CALL(Memset(d_nOut,0,sizeof(int)));
+        if (dp)
+          k_wideEmitLevel<<<divRoundUp(n,128),128,0,device->stream>>>
+            (bin,dp,lvl,roots[cur],n,roots[1-cur],d_nOut,base+n,base == 0);
+        else
+          k_collapseLevel<<<divRoundUp(n,128),128,0,device->stream>>>
+            (bin,lvl,roots[cur],n,roots[1-cur],d_nOut,base+n,d_err);
+        int nNext = 0;
+        BARNEY_CUDA_CALL(MemcpyAsync(&nNext,d_nOut,sizeof(int),
+                                     cudaMemcpyDefault,device->stream));
+        device->sync();
+        levels.push_back({lvl,n});
+        base += n;
+        n = nNext;
+        cur = 1-cur;
+      }
+      int err = 0;
+      BARNEY_CUDA_CALL(Memcpy(&err,d_err,sizeof(int),cudaMemcpyDefault));
+      void *wide = 0;
+      if (ok && !err) {
+        BARNEY_CUDA_CALL(Malloc(&wide,(size_t)base*sizeof(WideNode)));
+        size_t ofs = 0;
+        for (auto &l : levels) {
+          BARNEY_CUDA_CALL(MemcpyAsync((WideNode*)wide+ofs,l.first,
+                                       l.second*sizeof(WideNode),
+                                       cudaMemcpyDefault,device->stream));
+          ofs += l.second;
+        }
+        device->sync();
+      }
+      if (dp) BARNEY_CUDA_CALL(Free(dp));
+      for (auto &l : levels) BARNEY_CUDA_CALL(Free(l.first));
+      BARNEY_CUDA_CALL(Free(roots[0]));
+      BARNEY_CUDA_CALL(Free(roots[1]));
+      BARNEY_CUDA_CALL(Free(d_nOut));
+      BARNEY_CUDA_CALL(Free(d_err));
+      return wide;
+    }
+
     TrianglesGeomGroup::~TrianglesGeomGroup()
-    { freeClusterBLAS(); }
+    {
+      freeClusterBLAS();
+      if (wide4) {
+        SetActiveGPU forDuration(device);
+        BARNEY_CUDA_CALL_NOTHROW(Free(wide4));
+      }
+      if (triV) {
+        SetActiveGPU forDuration(device);
+        BARNEY_CUDA_CALL_NOTHROW(Free(triV));
+      }
+    }
+
+    __global__ void k_gatherTriangles(float4 *triV,
+                                      const GeomGroup::Prim *prims,
+                                      int numPrims,
+                                      const uint8_t *sbt,
+                                      size_t sbtEntrySize)
+    {
+      const int i = threadIdx.x+blockIdx.x*blockDim.x;
+      if (i >= numPrims) return;
+      const GeomGroup::Prim prim = prims[i];
+      const Geom::SBTHeader *h
+        = (const Geom::SBTHeader *)(sbt + prim.geomID*sbtEntrySize);
+      const vec3i idx = h->triangles.indices[prim.primID];
+      const vec3f v0 = h->triangles.vertices[idx.x];
+      const vec3f v1 = h->triangles.vertices[idx.y];
+      const vec3f v2 = h->triangles.vertices[idx.z];
+      // (v0, e1 = v1-v0, e2 = v2-v0): what the leaf test needs
+      const vec3f e1 = v1 - v0, e2 = v2 - v0;
+      triV[3*i+0] = make_float4(v0.x,v0.y,v0.z,0.f);
+      triV[3*i+1] = make_float4(e1.x,e1.y,e1.z,0.f);
+      triV[3*i+2] = make_float4(e2.x,e2.y,e2.z,0.f);
+    }
 
     void TrianglesGeomGroup::buildClusterBLAS(const box3f *primBounds)
     {
@@ -583,26 +1002,28 @@ namespace BARNEY_NS {
       delete[] bvh.nodes; bvh.nodes = d_nodes;
       delete[] bvh.primIDs; bvh.primIDs = d_primIDs;
 #else
-      buildConfig.maxAllowedLeafSize = 4;
+      // leaves of up to 2 triangles: measured best for the 4-wide
+      // kernels on GB200 (1: deeper tree; 8/16: leaf tests dominate)
+      buildConfig.maxAllowedLeafSize = 2;
+      buildConfig.makeLeafThreshold  = 2;
       cuBQL::DeviceMemoryResource memResource;
 
       BARNEY_CUDA_SYNC_CHECK();
 
-# if 0
-      cuBQL::cuda::sahBuilder(bvh,
-                              (const cuBQL::box_t<float,3>*)primBounds,
-                              numPrims,
-                              buildConfig,
-                              device->stream,
-                              memResource);
-# else
-      cuBQL::gpuBuilder(bvh,
-                        (const cuBQL::box_t<float,3>*)primBounds,
-                        numPrims,
-                        buildConfig,
-                        device->stream,
-                        memResource);
-# endif
+      if (device->triangleSAH)
+        cuBQL::cuda::sahBuilder(bvh,
+                                (const cuBQL::box_t<float,3>*)primBounds,
+                                numPrims,
+                                buildConfig,
+                                device->stream,
+                                memResource);
+      else
+        cuBQL::gpuBuilder(bvh,
+                          (const cuBQL::box_t<float,3>*)primBounds,
+                          numPrims,
+                          buildConfig,
+                          device->stream,
+                          memResource);
       device->sync();
 #endif
       // tensor-core cluster BLAS: needs the per-prim bounds and the prims
@@ -629,6 +1050,21 @@ namespace BARNEY_NS {
 
       BARNEY_CUDA_CALL(Free(bvh.primIDs));
       bvh.primIDs = 0;
+
+      // contiguous vertices in BVH prim order for the leaf tests
+      if (triV) { BARNEY_CUDA_CALL(Free(triV)); triV = 0; }
+      if (device->buildTriangleSoup && numPrims > 0) {
+        BARNEY_CUDA_CALL(Malloc((void**)&triV,(size_t)numPrims*3*sizeof(float4)));
+        k_gatherTriangles<<<divRoundUp(numPrims,128),128,0,device->stream>>>
+          (triV,prims,numPrims,sbt,sbtEntrySize);
+        device->sync();
+      }
+
+      // 4-wide BVH over the same leaves (GPU collapse of the binary BLAS)
+      if (wide4) { BARNEY_CUDA_CALL(Free(wide4)); wide4 = 0; }
+      if (device->buildWideBVH && triV && bvh.numNodes > 0)
+        wide4 = collapseToWide4(device,bvh.nodes,bvh.numNodes,
+                                device->wideSAH ? &triangleWideCosts : 0);
     }
     
 
@@ -725,6 +1161,10 @@ namespace BARNEY_NS {
       buildConfig.maxAllowedLeafSize = 1;
       // buildConfig.enableSAH();
       // buildConfig.makeLeafThreshold = 4;
+      // SAH (with BARNEY_CONFIG=triSAH=on) at leaf size 1: -2..2.5% on
+      // user-geometry scenes for ~30 ms more build; larger leaves are
+      // slower (every primitive is a dispatched intersection)
+      const bool userSAH = device->triangleSAH;
 
 #if FORCE_HOST_BUILDER
       BARNEY_CUDA_SYNC_CHECK();
@@ -756,14 +1196,15 @@ namespace BARNEY_NS {
       delete[] bvh.primIDs; bvh.primIDs = d_primIDs;
       
 #else
-# if 0
+      if (userSAH)
       cuBQL::cuda::sahBuilder(bvh,
                         (const cuBQL::box_t<float,3>*)primBounds,
                         numPrims,
                         buildConfig,
                         device->stream,
                         memResource);
-# else
+      else
+# if 1
       cuBQL::gpuBuilder(bvh,
                         (const cuBQL::box_t<float,3>*)primBounds,
                         numPrims,
@@ -791,12 +1232,32 @@ namespace BARNEY_NS {
       bvh.primIDs = 0;
 
       BARNEY_CUDA_CALL(Free(bvh.primIDs));
+
+      // 4-wide BVH over the same (BVH-ordered) leaves
+      if (wide4) { BARNEY_CUDA_CALL(Free(wide4)); wide4 = 0; }
+      // (not for volumes -- split kinds >= 16, see SplitTraceKinds.h --
+      // whose macro-cell walk is slower through the wide hook)
+      bool hasVolume = false;
+      for (auto g : geoms)
+        if (g && ((UserGeomType*)((UserGeom*)g)->gt)->kind >= 16) hasVolume = true;
+      if (device->buildWideBVH && bvh.numNodes > 0 && !hasVolume) {
+        wide4 = collapseToWide4(device,bvh.nodes,bvh.numNodes,
+                                device->wideSAH ? &userWideCosts : 0);
+      }
     }
     
     UserGeomGroup::UserGeomGroup(Device *device,
                                  const std::vector<Geom *> &geoms)
       : GeomGroup(device, geoms)
     {}
+
+    UserGeomGroup::~UserGeomGroup()
+    {
+      if (wide4) {
+        SetActiveGPU forDuration(device);
+        BARNEY_CUDA_CALL_NOTHROW(Free(wide4));
+      }
+    }
 
     GeomGroup::DeviceRecord TrianglesGeomGroup::getRecord() 
     {
@@ -807,6 +1268,8 @@ namespace BARNEY_NS {
       record.prims = prims;
       record.bvhNodes = bvhNodes;
       record.clusters = clusters;
+      record.triV = triV;
+      record.wide4 = wide4;
       return record;
     }
     
@@ -819,6 +1282,8 @@ namespace BARNEY_NS {
       record.prims = prims;
       record.bvhNodes = bvhNodes;
       record.clusters = {};
+      record.triV = 0;
+      record.wide4 = wide4;
       return record;
     }
 

@@ -120,7 +120,12 @@ namespace BARNEY_NS {
                      vec3f dir,
                      float t0,
                      float t1,
-                     void *prdPtr);
+                     void *prdPtr,
+                     /*! cut-only kernels (modes 9, 12): reject hits with
+                         dot(xyz, P) + w < 0; w <= -1e28: no cut plane.
+                         An argument, not a member: the generic kernels
+                         keep this object in local memory */
+                     vec4f cutPlane = vec4f(0.f,0.f,0.f,-1e30f));
       
       inline __device__
       bool intersectTriangle(const vec3f v0,const vec3f v1,const vec3f v2, bool dbg=false);

@@ -18,6 +18,12 @@
 #include <cuBQL/queries/triangleData/math/rayTriangleIntersections.h>
 #include <cuBQL/traversal/rayQueries.h>
 #include "rtcore/cuda/TCTrace.h"
+#if defined(BARNEY_TRAV_STATS) && BARNEY_TRAV_STATS
+# include <vector>
+# include <algorithm>
+# include <cstdio>
+# include <cstdlib>
+#endif
 
 namespace BARNEY_NS {
   namespace rtc {
@@ -28,9 +34,14 @@ namespace BARNEY_NS {
       { return false; }
       static inline __device__ bool intersectAll(int kind, TraceInterface &ti)
       { return false; }
+      template<bool FAST = false>
       static inline __device__ void filterHit(int kind, bool isTriangles,
                                               TraceInterface &ti)
       {}
+      static inline __device__ bool resolveTriangles(TraceInterface &ti)
+      { return false; }
+      static inline __device__ bool resolveUser(int kind, TraceInterface &ti)
+      { return false; }
     };
 
     inline __device__
@@ -48,6 +59,611 @@ namespace BARNEY_NS {
         escapes into callbacks, so every access is a local-memory load or
         store (ncu: ~10x the local traffic of a standalone cuBQL kernel).
         Same BVH walk and the same triangle test as the generic path. */
+#ifndef BARNEY_TRI_TRAVERSE_V2
+# define BARNEY_TRI_TRAVERSE_V2 1
+#endif
+#ifndef BARNEY_TRAV_STATS
+# define BARNEY_TRAV_STATS 0
+#endif
+#if BARNEY_TRAV_STATS
+    /*! [counter*32 + lane]: 0 rays, 1 wide inner-node visits, 2 leaf
+        visits, 3 triangle tests (lane-spread to limit atomic contention) */
+    static __device__ unsigned long long g_travStats[4*32];
+    /*! per ray (launch order): [0] flags (1 = traced, 2 = occlusion
+        ray), [1] inner visits, [2] leaf visits, [3] triangle tests */
+    enum { BN_STAT_MAXRAYS = 1<<22 };
+    static __device__ uint16_t g_rayStat[4][BN_STAT_MAXRAYS];
+# define BN_TRAV_STAT(i)                                                \
+    { atomicAdd(&::BARNEY_NS::rtc::g_travStats[(i)*32+(threadIdx.x&31)],1ull); \
+      const uint32_t g_ = blockIdx.x*blockDim.x+threadIdx.x;            \
+      if ((i) > 0 && g_ < BN_STAT_MAXRAYS) ::BARNEY_NS::rtc::g_rayStat[i][g_]++; }
+# define BN_TRAV_RAYFLAGS(f)                                            \
+    { const uint32_t g_ = blockIdx.x*blockDim.x+threadIdx.x;            \
+      if (g_ < BN_STAT_MAXRAYS) ::BARNEY_NS::rtc::g_rayStat[0][g_] = (f); }
+#else
+# define BN_TRAV_STAT(i)
+# define BN_TRAV_RAYFLAGS(f)
+#endif
+#ifndef BARNEY_GENERIC_TRAVERSE_V2
+# define BARNEY_GENERIC_TRAVERSE_V2 1
+#endif
+/* generic split kernels whose enterBlas walks BLASes with a 4-wide BVH */
+#ifndef BARNEY_WIDE_HOOK_ALL
+# define BARNEY_WIDE_HOOK_ALL 1
+#endif
+#if BARNEY_WIDE_HOOK_ALL
+# define BARNEY_WIDE_HOOK_MODE(m) ((m) == 1 || (m) == 5 || (m) == 12)
+#else
+# define BARNEY_WIDE_HOOK_MODE(m) ((m) == 5)
+#endif
+#if BARNEY_TRI_TRAVERSE_V2
+    /*! lean two-level traversal for the triangles-only kernel (mode 3).
+        Versus cuBQL's generic shrinkingRayQuery (same tree, same
+        triangle test, same hits):
+        - the traversal stack lives in shared memory (TRI_SMEM_DEPTH
+          entries per thread, overflow to a local array): cuBQL's two
+          64-entry local stacks (768 B/thread) thrash L1 at 1024
+          threads/SM and go to L2;
+        - entries are the far child's node index + entry distance; its
+          admin is reloaded on pop (an L1 hit: the node was just read);
+        - slab test as one FMA per plane (org*rcp precomputed);
+        - the prim record (geomID, primID) is read once, after
+          traversal, for the final hit only. */
+    namespace tri {
+      /*! the m3 kernel is a 1D launch of BLOCK threads: a warp is 32
+          consecutive queue entries (an 8x4 pixel tile for camera rays) */
+#ifndef BARNEY_TRI_BLOCK
+# define BARNEY_TRI_BLOCK 32
+#endif
+#ifndef BARNEY_TRI_SMEM_DEPTH
+# define BARNEY_TRI_SMEM_DEPTH 16
+#endif
+      enum { SMEM_DEPTH = BARNEY_TRI_SMEM_DEPTH,
+             LOCAL_DEPTH = 64 - BARNEY_TRI_SMEM_DEPTH,
+             BLOCK = BARNEY_TRI_BLOCK };
+      using Node = cuBQL::bvh3f::Node;
+
+      struct NodePair { float4 a0, a1, b0, b1; };
+
+      /*! slab test of one child; true iff [tin,tout] overlaps [t0,t1] */
+      __device__ __forceinline__
+      bool slab(const float4 &p, const float4 &q,
+                const vec3f &rcp, const vec3f &ood,
+                float t0, float t1, float &tin)
+      {
+        // p = (lo.x, lo.y, lo.z, hi.x), q = (hi.y, hi.z, admin)
+        const float lx = fmaf(p.x,rcp.x,-ood.x), hx = fmaf(p.w,rcp.x,-ood.x);
+        const float ly = fmaf(p.y,rcp.y,-ood.y), hy = fmaf(q.x,rcp.y,-ood.y);
+        const float lz = fmaf(p.z,rcp.z,-ood.z), hz = fmaf(q.y,rcp.z,-ood.z);
+        tin = fmaxf(fmaxf(fminf(lx,hx),fminf(ly,hy)),fmaxf(fminf(lz,hz),t0));
+        const float tout
+          = fminf(fminf(fmaxf(lx,hx),fmaxf(ly,hy)),fminf(fmaxf(lz,hz),t1));
+        return tin <= tout;
+      }
+
+      __device__ __forceinline__ uint64_t adminOf(const float4 &q)
+      { return ((uint64_t)__float_as_uint(q.w) << 32) | __float_as_uint(q.z); }
+
+      __device__ __forceinline__ uint64_t loadAdmin(const Node *nodes, uint32_t i)
+      {
+        const uint2 a = __ldg((const uint2 *)&nodes[i].admin);
+        return ((uint64_t)a.y << 32) | a.x;
+      }
+      __device__ __forceinline__ uint32_t countOf(uint64_t admin)
+      { return (uint32_t)(admin >> Node::offset_bits); }
+      __device__ __forceinline__ uint32_t offsetOf(uint64_t admin)
+      { return (uint32_t)(admin & ((1ull << Node::offset_bits)-1)); }
+
+      /*! branchless Moller-Trumbore on (v0, e1, e2); same barycentric
+          convention as cuBQL's test (P = v0 + u*e1 + v*e2) */
+      __device__ __forceinline__
+      bool intersectMT(const float4 &V0, const float4 &E1, const float4 &E2,
+                       const vec3f &o, const vec3f &d, float t0, float t1,
+                       float &t, float &u, float &v)
+      {
+        const vec3f e1(E1.x,E1.y,E1.z), e2(E2.x,E2.y,E2.z);
+        const vec3f pv = cross(d,e2);
+        const float det = dot(e1,pv);
+        const float inv = 1.f/det;
+        const vec3f tv = o - vec3f(V0.x,V0.y,V0.z);
+        u = dot(tv,pv) * inv;
+        const vec3f qv = cross(tv,e1);
+        v = dot(d,qv) * inv;
+        t = dot(e2,qv) * inv;
+        return (det != 0.f) & (u >= 0.f) & (v >= 0.f) & (u+v <= 1.f)
+          & (t > t0) & (t < t1);
+      }
+
+      __device__ __forceinline__ float rcpApprox(float x)
+      { float r; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
+
+      /*! intersectMT with an approximate reciprocal of the determinant
+          (one MUFU instead of the IEEE division and its slow path) */
+      __device__ __forceinline__
+      bool intersectMTfast(const float4 &V0, const float4 &E1, const float4 &E2,
+                           const vec3f &o, const vec3f &d, float t0, float t1,
+                           float &t, float &u, float &v)
+      {
+        const vec3f e1(E1.x,E1.y,E1.z), e2(E2.x,E2.y,E2.z);
+        const vec3f pv = cross(d,e2);
+        const float det = dot(e1,pv);
+        const float inv = rcpApprox(det);
+        const vec3f tv = o - vec3f(V0.x,V0.y,V0.z);
+        u = dot(tv,pv) * inv;
+        const vec3f qv = cross(tv,e1);
+        v = dot(d,qv) * inv;
+        t = dot(e2,qv) * inv;
+        return (det != 0.f) & (u >= 0.f) & (v >= 0.f) & (u+v <= 1.f)
+          & (t > t0) & (t < t1);
+      }
+
+      /*! traversal stack entry: x = node index (or leaf ref), y = entry
+          distance (float bits). One 8-byte shared-memory access per
+          push/pop; a thread's entries are BLOCK apart (no bank conflicts) */
+      using StackEntry = uint2;
+
+      /*! inline cut-plane test (modes 9/12): same as
+          OptixGlobals::hitOnInvisibleSide */
+      struct CutTest {
+        vec3f org, dir; vec4f cp;
+        __device__ __forceinline__ bool rejects(float t) const
+        {
+          if (cp.w <= -1e28f) return false;
+          const vec3f P = org + t * dir;
+          return dot(vec3f(cp.x,cp.y,cp.z),P) + cp.w < 0.f;
+        }
+      };
+
+      __device__ __forceinline__ void cswap(float &da, uint32_t &ra,
+                                            float &db, uint32_t &rb)
+      {
+        const bool s = db < da;
+        const float    td = s ? db : da; db = s ? da : db; da = td;
+        const uint32_t tr = s ? rb : ra; rb = s ? ra : rb; ra = tr;
+      }
+
+      /*! traverse one BLAS as a 4-wide BVH, from its root; the stack
+          starts at 'spBase' (entries below belong to the TLAS). Returns
+          true iff an occlusion-only ray found its hit. */
+      /*! per-candidate hook: true = accept (modes 3/9: always) */
+      struct NoFilter {
+        __device__ __forceinline__
+        bool operator()(int, uint32_t, float, float, float) const { return true; }
+      };
+
+      /*! walk one BLAS as a 4-wide BVH from its root; the stack starts
+          at 'spBase' (entries below belong to the TLAS). Returns true iff
+          an occlusion-only ray found its hit. s_my: this thread's column
+          of the shared stack (entries BLOCK apart); deeper entries
+          overflow to l_ent. tmax must be finite (empty child slots hold
+          an all-+inf box, see k_collapseLevel). One loop body on purpose:
+          factoring the step into a function made ptxas spill the node
+          pointer again (local loads 8M -> 33M sectors, +2.5% frame). */
+      template<bool CUT, typename F>
+      __device__ __forceinline__
+      bool traverseWide4(const CutTest &cut, const F &accept,
+                         const WideNode *nodes, const float4 *triV,
+                         const vec3f &o, const vec3f &d, float t0,
+                         float &tmax, int &bestPrim,
+                         int instID, vec2f &bary, bool terminateOnHit,
+                         int spBase, StackEntry *s_my, StackEntry *l_ent)
+      {
+        const vec3f rcp(1.f/d.x,1.f/d.y,1.f/d.z);
+        const vec3f ood = o * rcp;
+        const float INF = __int_as_float(0x7f800000);
+        int sp = spBase;
+        uint32_t ref = 0;
+        while (true) {
+          if (!(ref & WideNode4::LEAF)) {
+            BN_TRAV_STAT(1);
+            float dd[4];
+            #if BARNEY_WIDE_QUANT
+            // quantized node: t = q * (2^e * rcp) + (origin - o) * rcp
+            const uint4 *np = (const uint4 *)(nodes + ref);
+            const uint4 H = __ldg(np+0), R = __ldg(np+1);
+            const uint4 Q0 = __ldg(np+2), Q1 = __ldg(np+3);
+            uint32_t rf[4] = { R.x, R.y, R.z, R.w };
+            auto p2 = [](uint32_t e8) {
+              return __int_as_float(((int)(int8_t)e8 + 127) << 23); };
+            const vec3f rs(p2(H.w & 0xff)*rcp.x, p2((H.w >> 8) & 0xff)*rcp.y,
+                         p2((H.w >> 16) & 0xff)*rcp.z);
+            const vec3f bs((__uint_as_float(H.x)-o.x)*rcp.x,
+                         (__uint_as_float(H.y)-o.y)*rcp.y,
+                         (__uint_as_float(H.z)-o.z)*rcp.z);
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+              auto B = [k](uint32_t v) { return (float)((v >> (8*k)) & 0xff); };
+              const float x0 = fmaf(B(Q0.x),rs.x,bs.x), x1 = fmaf(B(Q0.w),rs.x,bs.x);
+              const float y0 = fmaf(B(Q0.y),rs.y,bs.y), y1 = fmaf(B(Q1.x),rs.y,bs.y);
+              const float z0 = fmaf(B(Q0.z),rs.z,bs.z), z1 = fmaf(B(Q1.y),rs.z,bs.z);
+#else
+            const WideChildren wc = loadWide(nodes,ref);
+            const float4 lx = wc.lx, ly = wc.ly, lz = wc.lz;
+            const float4 hx = wc.hx, hy = wc.hy, hz = wc.hz;
+            const uint4  rr = wc.rr;
+            uint32_t rf[4] = { rr.x, rr.y, rr.z, rr.w };
+            const float LX[4] = {lx.x,lx.y,lx.z,lx.w}, LY[4] = {ly.x,ly.y,ly.z,ly.w};
+            const float LZ[4] = {lz.x,lz.y,lz.z,lz.w}, HX[4] = {hx.x,hx.y,hx.z,hx.w};
+            const float HY[4] = {hy.x,hy.y,hy.z,hy.w}, HZ[4] = {hz.x,hz.y,hz.z,hz.w};
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+              const float x0 = fmaf(LX[k],rcp.x,-ood.x), x1 = fmaf(HX[k],rcp.x,-ood.x);
+              const float y0 = fmaf(LY[k],rcp.y,-ood.y), y1 = fmaf(HY[k],rcp.y,-ood.y);
+              const float z0 = fmaf(LZ[k],rcp.z,-ood.z), z1 = fmaf(HZ[k],rcp.z,-ood.z);
+#endif
+              const float tin
+                = fmaxf(fmaxf(fminf(x0,x1),fminf(y0,y1)),fmaxf(fminf(z0,z1),t0));
+              const float tout
+                = fminf(fminf(fmaxf(x0,x1),fmaxf(y0,y1)),fminf(fmaxf(z0,z1),tmax));
+#if BARNEY_WIDE_QUANT
+              dd[k] = (tin <= tout && rf[k] != WideNode4::EMPTY) ? tin : INF;
+#else
+              dd[k] = (tin <= tout) ? tin : INF;
+#endif
+            }
+            cswap(dd[0],rf[0],dd[1],rf[1]);
+            cswap(dd[2],rf[2],dd[3],rf[3]);
+            cswap(dd[0],rf[0],dd[2],rf[2]);
+            cswap(dd[1],rf[1],dd[3],rf[3]);
+            cswap(dd[1],rf[1],dd[2],rf[2]);
+            if (dd[0] != INF) {
+              // push the other hits, farthest deepest. Sorted, so the hits
+              // are a prefix of dd[1..3]: entry k goes to sp+np-k, no
+              // branches unless the shared part of the stack could overflow
+              const bool v1 = dd[1] != INF, v2 = dd[2] != INF, v3 = dd[3] != INF;
+              const int np = (int)v1 + (int)v2 + (int)v3;
+              if (sp + 3 <= SMEM_DEPTH) {
+                StackEntry *top = s_my + (sp + np) * BLOCK;
+                if (v1) top[-1*BLOCK] = make_uint2(rf[1],__float_as_uint(dd[1]));
+                if (v2) top[-2*BLOCK] = make_uint2(rf[2],__float_as_uint(dd[2]));
+                if (v3) top[-3*BLOCK] = make_uint2(rf[3],__float_as_uint(dd[3]));
+                sp += np;
+              } else {
+#pragma unroll
+                for (int k = 3; k >= 1; k--) {
+                  if (dd[k] == INF) continue;
+                  const StackEntry ent = make_uint2(rf[k],__float_as_uint(dd[k]));
+                  if (sp < SMEM_DEPTH) s_my[sp*BLOCK] = ent;
+                  else if (sp < SMEM_DEPTH+LOCAL_DEPTH) l_ent[sp-SMEM_DEPTH] = ent;
+                  else continue; // overflow (cannot happen for sane trees)
+                  ++sp;
+                }
+              }
+              ref = rf[0];
+              continue;
+            }
+          } else {
+            BN_TRAV_STAT(2);
+            const uint32_t ofs = ref & ((1u << WideNode4::OFS_BITS)-1);
+            const uint32_t cnt = (ref & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
+            const float4 *tp = triV + 3*ofs;
+            for (uint32_t i = 0; i < cnt; i++, tp += 3) {
+              BN_TRAV_STAT(3);
+              const float4 A = __ldg(tp+0), B = __ldg(tp+1), C = __ldg(tp+2);
+              float t, u, v;
+              bool hit = intersectMTfast(A,B,C,o,d,t0,tmax,t,u,v);
+              if constexpr (CUT) hit = hit && !cut.rejects(t);
+              if (hit && !accept(instID,ofs+i,t,u,v)) hit = false;
+              if (hit) {
+                // (the caller sets bestInst when tmax shrank)
+                tmax = t;
+                bestPrim = (int)(ofs+i);
+                bary = vec2f(u,v);
+              }
+            }
+            if (terminateOnHit && bestPrim >= 0) return true;
+          }
+          // pop the nearest pending entry still in front of tmax
+          while (true) {
+            if (sp == spBase) return false;
+            --sp;
+            const StackEntry ent
+              = (sp < SMEM_DEPTH) ? s_my[sp*BLOCK] : l_ent[sp-SMEM_DEPTH];
+            if (__uint_as_float(ent.y) <= tmax) { ref = ent.x; break; }
+          }
+        }
+      }
+    }
+
+    /*! WIDE_ONLY (mode 3): every BLAS has a 4-wide BVH (host-checked),
+        so the binary BLAS path is not compiled in (-5% frame time: the
+        union of both paths costs registers); mode 7 keeps both */
+    namespace tri {
+      /*! 4-wide walk of one triangle BLAS for the generic split kernels:
+          'ray' is cuBQL's ray (object space here, tMax shrinks in place);
+          leaves call intersectPrim(primIdx) like cuBQL's forEachPrim
+          (returns the new tMax, < 0 = terminate). Stack in local memory:
+          a shared-memory stack costs these kernels L1 capacity. */
+      template<typename IntersectPrim>
+      __device__ __forceinline__
+      void wideForEachPrim(const WideNode *nodes, ::cuBQL::ray3f &ray,
+                           const IntersectPrim &intersectPrim)
+      {
+        enum { DEPTH = 64 };
+        uint2 s_ent[DEPTH];   // (ref, entry distance bits)
+        int sp = 0;
+        const float INF = __int_as_float(0x7f800000);
+        const vec3f d = (const vec3f&)ray.direction;
+        const vec3f rcp(1.f/d.x,1.f/d.y,1.f/d.z);
+        const vec3f ood = (const vec3f&)ray.origin * rcp;
+        uint32_t ref = 0;
+        while (true) {
+          bool popNext = false;
+          if (!(ref & WideNode4::LEAF)) {
+            const WideChildren wc = loadWide(nodes,ref);
+            const float4 lx = wc.lx, ly = wc.ly, lz = wc.lz;
+            const float4 hx = wc.hx, hy = wc.hy, hz = wc.hz;
+            const uint4  rr = wc.rr;
+            float dd[4]; uint32_t rf[4] = { rr.x, rr.y, rr.z, rr.w };
+            const float LX[4] = {lx.x,lx.y,lx.z,lx.w}, LY[4] = {ly.x,ly.y,ly.z,ly.w};
+            const float LZ[4] = {lz.x,lz.y,lz.z,lz.w}, HX[4] = {hx.x,hx.y,hx.z,hx.w};
+            const float HY[4] = {hy.x,hy.y,hy.z,hy.w}, HZ[4] = {hz.x,hz.y,hz.z,hz.w};
+#pragma unroll
+            for (int k = 0; k < 4; k++) {
+              const float x0 = fmaf(LX[k],rcp.x,-ood.x), x1 = fmaf(HX[k],rcp.x,-ood.x);
+              const float y0 = fmaf(LY[k],rcp.y,-ood.y), y1 = fmaf(HY[k],rcp.y,-ood.y);
+              const float z0 = fmaf(LZ[k],rcp.z,-ood.z), z1 = fmaf(HZ[k],rcp.z,-ood.z);
+              const float tin
+                = fmaxf(fmaxf(fminf(x0,x1),fminf(y0,y1)),fmaxf(fminf(z0,z1),ray.tMin));
+              const float tout
+                = fminf(fminf(fmaxf(x0,x1),fmaxf(y0,y1)),fminf(fmaxf(z0,z1),ray.tMax));
+              dd[k] = (tin <= tout && rf[k] != WideNode4::EMPTY) ? tin : INF;
+            }
+            cswap(dd[0],rf[0],dd[1],rf[1]);
+            cswap(dd[2],rf[2],dd[3],rf[3]);
+            cswap(dd[0],rf[0],dd[2],rf[2]);
+            cswap(dd[1],rf[1],dd[3],rf[3]);
+            cswap(dd[1],rf[1],dd[2],rf[2]);
+            if (dd[0] == INF) popNext = true;
+            else {
+              // farthest deepest; the hits are a prefix of dd[1..3]
+              const bool v1 = dd[1] != INF, v2 = dd[2] != INF, v3 = dd[3] != INF;
+              const int np = (int)v1 + (int)v2 + (int)v3;
+              if (sp + 3 <= DEPTH) {
+                if (v1) s_ent[sp+np-1] = make_uint2(rf[1],__float_as_uint(dd[1]));
+                if (v2) s_ent[sp+np-2] = make_uint2(rf[2],__float_as_uint(dd[2]));
+                if (v3) s_ent[sp+np-3] = make_uint2(rf[3],__float_as_uint(dd[3]));
+                sp += np;
+              } else {
+#pragma unroll
+                for (int k = 3; k >= 1; k--)
+                  if (dd[k] != INF && sp < DEPTH)
+                    s_ent[sp++] = make_uint2(rf[k],__float_as_uint(dd[k]));
+              }
+              ref = rf[0];
+            }
+          } else {
+            const uint32_t ofs = ref & ((1u << WideNode4::OFS_BITS)-1);
+            const uint32_t cnt = (ref & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
+            for (uint32_t i = 0; i < cnt; i++) {
+              ray.tMax = fminf(ray.tMax,intersectPrim(ofs+i));
+              if (ray.tMax < 0.f) return;
+            }
+            popNext = true;
+          }
+          if (popNext) {
+            bool found = false;
+            while (sp > 0) {
+              const uint2 e = s_ent[--sp];
+              if (__uint_as_float(e.y) <= ray.tMax) { ref = e.x; found = true; break; }
+            }
+            if (!found) return;
+          }
+        }
+      }
+
+      /*! BLAS handed to cuBQL after the wide walk did the work: an inner
+          root whose two children are degenerate boxes at 3e38 (no ray
+          reaches them before its tMax); were one reached anyway, its
+          leaf re-tests primitive 0, which is harmless */
+      __device__ __align__(16) const uint32_t g_emptyBlas[24] = {
+        0u,0u,0u, 0u,0u,0u, 1u,0u,
+        0x7f61b1e6u,0x7f61b1e6u,0x7f61b1e6u, 0x7f61b1e6u,0x7f61b1e6u,0x7f61b1e6u, 0u,0x00010000u,
+        0x7f61b1e6u,0x7f61b1e6u,0x7f61b1e6u, 0x7f61b1e6u,0x7f61b1e6u,0x7f61b1e6u, 0u,0x00010000u };
+    }
+
+    template<bool WIDE_ONLY, bool CUT = false, typename F = tri::NoFilter>
+    __device__ __forceinline__
+    void traceTrianglesOnly(rtc::AccelHandle _world,
+                            vec3f org,
+                            vec3f dir,
+                            float t0,
+                            float t1,
+                            TraceInterface::HitRecord *hitRecords,
+                            int rayIdx,
+                            bool terminateOnHit,
+                            tri::StackEntry (*s_ent)[tri::BLOCK],
+                            vec4f cutPlane = vec4f(0.f,0.f,0.f,-1e30f),
+                            const F &filter = F())
+    {
+      using namespace tri;
+      BN_TRAV_STAT(0);
+      BN_TRAV_RAYFLAGS(terminateOnHit ? 3 : 1);
+      const CutTest cut{org,dir,cutPlane};
+      InstanceGroup::DeviceRecord *model
+        = (InstanceGroup::DeviceRecord *)_world;
+      TraceInterface::HitRecord h;
+      h.primID = -1;
+      h.geomID = 0;
+      h.instID = -1;
+      h.tMax   = t1;
+      h.triangleBarycentrics = vec2f(0.f);
+      if (!model || !model->instanceRecords) {
+        hitRecords[rayIdx] = h;
+        return;
+      }
+      StackEntry l_ent[LOCAL_DEPTH];
+      StackEntry *s_my = &s_ent[0][threadIdx.x];
+
+      const Node *tlasNodes = model->bvh.nodes;
+      const uint32_t *tlasPrimIDs = model->bvh.primIDs;
+      const Node *nodes = tlasNodes;
+      const float4 *triV = 0;
+      const InstanceGroup::InstanceRecord *inst = 0;
+
+      vec3f o = org, d = dir;
+      vec3f rcp(1.f/d.x,1.f/d.y,1.f/d.z);
+      vec3f ood = o * rcp;
+      // finite: empty wide-node slots are all-+inf boxes (always a miss)
+      float tmax = fminf(t1,3.402823466e38f);
+
+      int  bestPrim = -1, bestInst = -1;
+      int  instID = -1;
+      int  sp = 0, blasBase = -1;
+      uint64_t admin = loadAdmin(nodes,0);
+
+      bool terminated = false;
+      while (true) {
+        // ---- descend inner nodes until a leaf or a dead end
+        bool leaf = false;
+        while (true) {
+          if (countOf(admin) != 0) {
+            if (blasBase >= 0) { leaf = true; break; }
+            // instance leaf (two-level BVH: one instance per TLAS leaf)
+            const uint32_t ofs = offsetOf(admin);
+            instID = tlasPrimIDs ? tlasPrimIDs[ofs] : ofs;
+            inst = model->instanceRecords + instID;
+            o = xfmPoint(inst->worldToObjectXfm,org);
+            d = xfmVector(inst->worldToObjectXfm,dir);
+            if (d.x == 0.f) d.x = 1e-20f;
+            if (d.y == 0.f) d.y = 1e-20f;
+            if (d.z == 0.f) d.z = 1e-20f;
+            if (inst->group.wide4) {
+              // whole BLAS as a 4-wide BVH, then back to the TLAS
+              const float tBefore = tmax;
+              const bool done
+                = traverseWide4<CUT>(cut,filter,(const WideNode *)inst->group.wide4,
+                                     inst->group.triV,o,d,t0,tmax,
+                                     bestPrim,instID,
+                                     h.triangleBarycentrics,terminateOnHit,
+                                     sp,s_my,l_ent);
+              // hits are accepted only below tmax: it shrank iff the best
+              // hit is now in this instance
+              if (tmax < tBefore) bestInst = instID;
+              if (done) {
+                terminated = true;
+                break;
+              }
+              o = org; d = dir;
+              break; // dead end in the TLAS: pop
+            }
+            if constexpr (WIDE_ONLY) break; // host guarantees wide4
+            rcp = vec3f(1.f/d.x,1.f/d.y,1.f/d.z);
+            ood = o * rcp;
+            nodes = inst->group.bvhNodes;
+            triV  = inst->group.triV;
+            blasBase = sp;
+            admin = loadAdmin(nodes,0);
+            continue;
+          }
+          const uint32_t c = offsetOf(admin);
+          const float4 *np = (const float4 *)(nodes + c);
+          const float4 a0 = __ldg(np+0), a1 = __ldg(np+1);
+          const float4 b0 = __ldg(np+2), b1 = __ldg(np+3);
+          float tinA, tinB;
+          const bool hA = slab(a0,a1,rcp,ood,t0,tmax,tinA);
+          const bool hB = slab(b0,b1,rcp,ood,t0,tmax,tinB);
+          if (hA && hB) {
+            const bool aFirst = tinA <= tinB;
+            const uint32_t farIdx = aFirst ? c+1 : c;
+            const float    farT   = aFirst ? tinB : tinA;
+            const StackEntry ent = make_uint2(farIdx,__float_as_uint(farT));
+            if (sp < SMEM_DEPTH) {
+              s_my[sp*BLOCK] = ent;
+            } else if (sp < SMEM_DEPTH+LOCAL_DEPTH) {
+              l_ent[sp-SMEM_DEPTH] = ent;
+            } else {
+              break; // stack overflow (cannot happen for sane trees): drop
+            }
+            ++sp;
+            admin = adminOf(aFirst ? a1 : b1);
+          } else if (hA) {
+            admin = adminOf(a1);
+          } else if (hB) {
+            admin = adminOf(b1);
+          } else {
+            break;
+          }
+        }
+
+        if (leaf) {
+          // ---- leaf: contiguous triangles in BVH prim order
+          const uint32_t ofs = offsetOf(admin), cnt = countOf(admin);
+          for (uint32_t i = 0; i < cnt; i++) {
+            const uint32_t primIdx = ofs + i;
+            if (triV) {
+              const float4 A = __ldg(triV + 3*primIdx+0);
+              const float4 B = __ldg(triV + 3*primIdx+1);
+              const float4 C = __ldg(triV + 3*primIdx+2);
+              float t, u, v;
+              if (!intersectMT(A,B,C,o,d,t0,tmax,t,u,v)) continue;
+              if constexpr (CUT) if (cut.rejects(t)) continue;
+              tmax = t;
+              bestPrim = (int)primIdx;
+              bestInst = instID;
+              h.triangleBarycentrics = vec2f(u,v);
+              continue;
+            }
+            cuBQL::triangle_t<float> T;
+            {
+              // no contiguous copy (BARNEY_CONFIG=triSoup=off): indexed fetch
+              const GeomGroup::DeviceRecord &group = inst->group;
+              const GeomGroup::Prim prim = group.prims[primIdx];
+              const Geom::SBTHeader *header = (const Geom::SBTHeader *)
+                (group.sbt + prim.geomID * group.sbtEntrySize);
+              const vec3i idx = header->triangles.indices[prim.primID];
+              (vec3f&)T.a = header->triangles.vertices[idx.x];
+              (vec3f&)T.b = header->triangles.vertices[idx.y];
+              (vec3f&)T.c = header->triangles.vertices[idx.z];
+            }
+            const ::cuBQL::ray3f ray((const cuBQL::vec3f&)o,
+                                     (const cuBQL::vec3f&)d, t0, tmax);
+            cuBQL::RayTriangleIntersection_t<float> isec;
+            if (!isec.compute(ray,T,false)) continue;
+            if constexpr (CUT) if (cut.rejects(isec.t)) continue;
+            tmax = isec.t;
+            bestPrim = (int)primIdx;
+            bestInst = instID;
+            h.triangleBarycentrics = vec2f(isec.u,isec.v);
+          }
+          if (terminateOnHit && bestPrim >= 0) break;
+        }
+        if (terminated) break;
+
+        // ---- pop the nearest pending node still in front of tmax
+        bool done = false;
+        while (true) {
+          if (sp == blasBase) {
+            nodes = tlasNodes;
+            o = org; d = dir;
+            rcp = vec3f(1.f/d.x,1.f/d.y,1.f/d.z);
+            ood = o * rcp;
+            blasBase = -1;
+          }
+          if (sp == 0) { done = true; break; }
+          --sp;
+          const StackEntry ent
+            = (sp < SMEM_DEPTH) ? s_my[sp*BLOCK] : l_ent[sp-SMEM_DEPTH];
+          const uint32_t idx = ent.x;
+          if (__uint_as_float(ent.y) > tmax) continue;
+          admin = loadAdmin(nodes,idx);
+          break;
+        }
+        if (done) break;
+      }
+
+      if (bestPrim >= 0) {
+        const GeomGroup::Prim prim
+          = model->instanceRecords[bestInst].group.prims[bestPrim];
+        h.primID = prim.primID;
+        h.geomID = prim.geomID;
+        h.instID = bestInst;
+        h.tMax   = tmax;
+      }
+      hitRecords[rayIdx] = h;
+    }
+
+#else
     __device__ __forceinline__
     void traceTrianglesOnly(rtc::AccelHandle _world,
                             vec3f org,
@@ -82,12 +698,23 @@ namespace BARNEY_NS {
       {
         const GeomGroup::DeviceRecord &group = inst->group;
         const GeomGroup::Prim prim = group.prims[primIdx];
-        const Geom::SBTHeader *header
-          = (const Geom::SBTHeader *)(group.sbt + prim.geomID * group.sbtEntrySize);
-        const vec3i indices = header->triangles.indices[prim.primID];
-        const vec3f v0 = header->triangles.vertices[indices.x];
-        const vec3f v1 = header->triangles.vertices[indices.y];
-        const vec3f v2 = header->triangles.vertices[indices.z];
+        vec3f v0, v1, v2;
+        if (group.triV) {
+          // contiguous per-prim vertices (same values as below)
+          // soup is (v0, e1, e2): not bit-identical to the indexed fetch
+          const float4 a = group.triV[3*primIdx+0];
+          const float4 b = group.triV[3*primIdx+1];
+          const float4 c = group.triV[3*primIdx+2];
+          v0 = vec3f(a.x,a.y,a.z);
+          v1 = v0 + vec3f(b.x,b.y,b.z); v2 = v0 + vec3f(c.x,c.y,c.z);
+        } else {
+          const Geom::SBTHeader *header
+            = (const Geom::SBTHeader *)(group.sbt + prim.geomID * group.sbtEntrySize);
+          const vec3i indices = header->triangles.indices[prim.primID];
+          v0 = header->triangles.vertices[indices.x];
+          v1 = header->triangles.vertices[indices.y];
+          v2 = header->triangles.vertices[indices.z];
+        }
         Triangle3f tri;
         tri.a = (const cuBQL::vec3f&)v0;
         tri.b = (const cuBQL::vec3f&)v1;
@@ -120,6 +747,7 @@ namespace BARNEY_NS {
           (enterBlas,leaveBlas,intersectPrim,model->bvh,ray);
       hitRecords[rayIdx] = h;
     }
+#endif
 
     template<typename UserDispatch>
     __device__ __forceinline__
@@ -128,7 +756,8 @@ namespace BARNEY_NS {
                                    vec3f dir,
                                    float t0,
                                    float t1,
-                                   void *prdPtr)
+                                   void *prdPtr,
+                                   vec4f cutPlane)
     {
       bool dbg = false;
       
@@ -142,15 +771,31 @@ namespace BARNEY_NS {
       /* read the mode into a local before any call: callees receive
          *this, so a member read later could not be constant-folded */
       const int mode = traceMode;
-      if (mode == 3) {
+      if (mode == 3 || mode == 7 || mode == 9) {
+#if BARNEY_TRI_TRAVERSE_V2
+        __shared__ tri::StackEntry s_ent[tri::SMEM_DEPTH][tri::BLOCK];
+        const int idx = getLaunchIndex().x + getLaunchDims().x * getLaunchIndex().y;
+        if (mode == 3)
+          traceTrianglesOnly<true>(_world,org,dir,t0,t1,hitRecords,idx,
+                                   terminateOnHit,s_ent);
+        else if (mode == 9)
+          traceTrianglesOnly<true,true>(_world,org,dir,t0,t1,hitRecords,idx,
+                                        terminateOnHit,s_ent,
+                                        cutPlane);
+        else
+          traceTrianglesOnly<false>(_world,org,dir,t0,t1,hitRecords,idx,
+                                    terminateOnHit,s_ent);
+#else
         traceTrianglesOnly(_world,org,dir,t0,t1,hitRecords,
                            getLaunchIndex().x
                            + getLaunchDims().x * getLaunchIndex().y,
                            terminateOnHit);
+#endif
         return;
       }
       const bool traverseOnly
-        = (mode == 1 || mode == 3 || mode == 4 || mode == 5);
+        = (mode == 1 || mode == 3 || mode == 4 || mode == 5 || mode == 7
+           || mode == 9 || mode == 12 || mode == 13);
       prd = prdPtr;
       world.org = org;
       world.dir = dir;
@@ -164,8 +809,46 @@ namespace BARNEY_NS {
         = (InstanceGroup::DeviceRecord *)_world;
       const int splitRayIdx
         = getLaunchIndex().x + getLaunchDims().x * getLaunchIndex().y;
-      if (mode == 2) {
+#if BARNEY_TRI_TRAVERSE_V2
+      if (mode == 13) {
+        // triangles-only world with stochastic coverage: lean 4-wide
+        // traversal; each candidate runs the triangle filter (cut plane,
+        // hit IDs, coverage) through this TraceInterface, as in m4
+        if (!model || !model->instanceRecords) {
+          hitRecords[splitRayIdx].primID = -1;
+          return;
+        }
+        auto filter = [&](int instID, uint32_t primIdx,
+                          float t, float u, float v) -> bool
+        {
+          const InstanceGroup::InstanceRecord *inst
+            = model->instanceRecords + instID;
+          const GeomGroup::DeviceRecord &group = inst->group;
+          const GeomGroup::Prim prim = group.prims[primIdx];
+          Geom::SBTHeader *header = (Geom::SBTHeader *)
+            (group.sbt + prim.geomID * group.sbtEntrySize);
+          currentInstance = inst;
+          geomData = header+1;
+          current.primID = prim.primID;
+          current.geomID = prim.geomID;
+          current.instID = instID;
+          current.tMax   = t;
+          current.triangleBarycentrics = vec2f(u,v);
+          rejectThisHit = false;
+          UserDispatch::template filterHit<true>(header->kind,true,*this);
+          return !rejectThisHit;
+        };
+        __shared__ tri::StackEntry s_ent[tri::SMEM_DEPTH][tri::BLOCK];
+        traceTrianglesOnly<true,false>(_world,org,dir,t0,t1,hitRecords,
+                                       splitRayIdx,terminateOnHit,
+                                       s_ent,
+                                       vec4f(0.f,0.f,0.f,-1e30f),filter);
+        return;
+      }
+#endif
+      if (mode == 2 || mode == 8 || mode == 15) {
         // ---- resolve: shade the recorded closest hit exactly once
+        // (mode 8: triangles-only worlds, no function pointers at all)
         if (!model || !model->instanceRecords) return;
         const HitRecord h = hitRecords[splitRayIdx];
         if (h.primID < 0) return;
@@ -183,6 +866,18 @@ namespace BARNEY_NS {
         current.triangleBarycentrics = h.triangleBarycentrics;
         accepted = current;
         rejectThisHit = false;
+        if (mode == 8) {
+          UserDispatch::resolveTriangles(*this);
+          return;
+        }
+        if (mode == 15) {
+          // modes 1/12 worlds: triangles + known user-geometry kinds only
+          if (group.isTrianglesGroup) UserDispatch::resolveTriangles(*this);
+          else UserDispatch::resolveUser(header->kind,*this);
+          return;
+        }
+        if (group.isTrianglesGroup && UserDispatch::resolveTriangles(*this))
+          return;
         if (header->resolve) {
           // user geometry: one program shades the recorded hit
           header->resolve(*this);
@@ -217,6 +912,10 @@ namespace BARNEY_NS {
           = (Geom::SBTHeader *)geomSBT;
         this->geomData = (header+1);
         if (group->isTrianglesGroup) {
+          // (the generic kernels keep the indexed fetch: in these
+          // register-bound kernels the contiguous-vertex path measured
+          // slower -- legacy +3%, filter kernel +2.5%; only the lean
+          // triangles-only path uses group->triV)
           vec3i indices = header->triangles.indices[prim.primID];
           vec3f v0 = header->triangles.vertices[indices.x];
           vec3f v1 = header->triangles.vertices[indices.y];
@@ -239,7 +938,7 @@ namespace BARNEY_NS {
           // triangles-only split kernel: the host selects it only for
           // worlds without user geometry
           return accepted.tMax;
-        } else if (mode == 1 || mode == 4 || mode == 5) {
+        } else if (mode == 1 || mode == 4 || mode == 5 || mode == 12) {
           // split trace: geometry-only intersection via compile-time
           // dispatch; the host only selects this kernel when every user
           // geometry in the world has a known kind. Only mode 5 includes
@@ -258,12 +957,22 @@ namespace BARNEY_NS {
           if (current.tMax >= accepted.tMax)
             return accepted.tMax;
         }
+        if (mode == 12 && cutPlane.w > -1e28f) {
+          // cut-only world: the plane test is the whole filter
+          const vec3f P = world.org + current.tMax * world.dir;
+          if (dot(vec3f(cutPlane.x,cutPlane.y,cutPlane.z),P) + cutPlane.w < 0.f)
+            return accepted.tMax;
+        }
         rejectThisHit = false;
         if (mode == 4 || mode == 5) {
           // filtering split kernel: cut plane + coverage, inline, through
           // the renderer's compile-time hook (no shading, no calls)
-          UserDispatch::filterHit(header->kind,group->isTrianglesGroup,
-                                  *this);
+          if (mode == 4)
+            UserDispatch::template filterHit<true>(header->kind,
+                                                   group->isTrianglesGroup,*this);
+          else
+            UserDispatch::template filterHit<false>(header->kind,
+                                                    group->isTrianglesGroup,*this);
         } else if (!traverseOnly) {
           if (header->ah) header->ah(*this);
         }
@@ -297,6 +1006,25 @@ namespace BARNEY_NS {
         (vec3f&)out_ray.direction = object.dir;
         out_bvh = {0,0,0,0};
         out_bvh.nodes = currentInstance->group.bvhNodes;
+#if BARNEY_TRI_TRAVERSE_V2 && BARNEY_GENERIC_TRAVERSE_V2
+        // volume kernel only (m5, uncapped): in the register-capped
+        // kernels m1/m12 the extra code alone costs 10-25% (spills)
+        if (BARNEY_WIDE_HOOK_MODE(mode) && currentInstance->group.wide4) {
+          // triangle BLAS with a 4-wide BVH: walk it here (cuBQL's ray in
+          // object space, tMax shrinking in place), then give cuBQL an
+          // empty BLAS; user geometry and volumes stay on cuBQL
+          const cuBQL::vec3f so = ray.origin, sd = ray.direction;
+          (vec3f&)ray.origin    = object.org;
+          (vec3f&)ray.direction = object.dir;
+          if (ray.direction.x == 0.f) ray.direction.x = 1e-20f;
+          if (ray.direction.y == 0.f) ray.direction.y = 1e-20f;
+          if (ray.direction.z == 0.f) ray.direction.z = 1e-20f;
+          tri::wideForEachPrim((const WideNode *)currentInstance->group.wide4,
+                               ray,intersectPrim);
+          ray.origin = so; ray.direction = sd;
+          out_bvh.nodes = (cuBQL::bvh3f::Node *)tri::g_emptyBlas;
+        }
+#endif
       };
       auto leaveBlas = [this]() -> void {
         currentInstance = 0;
@@ -381,13 +1109,13 @@ namespace BARNEY_NS {
    exempt: it calls the register-heavy coverage filter, which a capped
    kernel cannot call. */
 #ifndef BARNEY_TRAVERSE_MIN_BLOCKS_TRI
-# define BARNEY_TRAVERSE_MIN_BLOCKS_TRI 4
+# define BARNEY_TRAVERSE_MIN_BLOCKS_TRI 32
 #endif
 #ifndef BARNEY_TRAVERSE_MIN_BLOCKS_USER
 # define BARNEY_TRAVERSE_MIN_BLOCKS_USER 3
 #endif
 #if BARNEY_TRAVERSE_MIN_BLOCKS_TRI > 0
-# define RTC_CUDA_TRAVERSE_BOUNDS_TRI __launch_bounds__(256,BARNEY_TRAVERSE_MIN_BLOCKS_TRI)
+# define RTC_CUDA_TRAVERSE_BOUNDS_TRI __launch_bounds__(rtc::tri::BLOCK,BARNEY_TRAVERSE_MIN_BLOCKS_TRI)
 #else
 # define RTC_CUDA_TRAVERSE_BOUNDS_TRI
 #endif
@@ -395,6 +1123,44 @@ namespace BARNEY_NS {
 # define RTC_CUDA_TRAVERSE_BOUNDS_USER __launch_bounds__(256,BARNEY_TRAVERSE_MIN_BLOCKS_USER)
 #else
 # define RTC_CUDA_TRAVERSE_BOUNDS_USER
+#endif
+
+/* triangles-only resolve kernel (m8): no indirect calls, so it can be
+   register-capped (blocks of 256) */
+#ifndef BARNEY_RESOLVE_MIN_BLOCKS
+# define BARNEY_RESOLVE_MIN_BLOCKS 4
+#endif
+#ifndef BARNEY_RESOLVE_BLOCK
+# define BARNEY_RESOLVE_BLOCK 256
+#endif
+#define RTC_CUDA_RESOLVE_BOUNDS_TRI __launch_bounds__(BARNEY_RESOLVE_BLOCK,BARNEY_RESOLVE_MIN_BLOCKS)
+/* user-geometry resolve kernel (m15): optional register cap */
+#ifndef BARNEY_RESOLVE_USER_MIN_BLOCKS
+# define BARNEY_RESOLVE_USER_MIN_BLOCKS 0
+#endif
+#if BARNEY_RESOLVE_USER_MIN_BLOCKS > 0
+# define RTC_CUDA_RESOLVE_BOUNDS_USER __launch_bounds__(BARNEY_RESOLVE_BLOCK,BARNEY_RESOLVE_USER_MIN_BLOCKS)
+#else
+# define RTC_CUDA_RESOLVE_BOUNDS_USER __launch_bounds__(BARNEY_RESOLVE_BLOCK)
+#endif
+
+/* filtering (m4) and volume (m5) kernels: optional register caps
+   (0 = compiler's choice) */
+#ifndef BARNEY_FILTER_MIN_BLOCKS
+# define BARNEY_FILTER_MIN_BLOCKS 0
+#endif
+#ifndef BARNEY_VOLUME_MIN_BLOCKS
+# define BARNEY_VOLUME_MIN_BLOCKS 0
+#endif
+#if BARNEY_FILTER_MIN_BLOCKS > 0
+# define RTC_CUDA_FILTER_BOUNDS __launch_bounds__(256,BARNEY_FILTER_MIN_BLOCKS)
+#else
+# define RTC_CUDA_FILTER_BOUNDS
+#endif
+#if BARNEY_VOLUME_MIN_BLOCKS > 0
+# define RTC_CUDA_VOLUME_BOUNDS __launch_bounds__(256,BARNEY_VOLUME_MIN_BLOCKS)
+#else
+# define RTC_CUDA_VOLUME_BOUNDS
 #endif
 
 /* one kernel per trace mode; the mode is a literal so the inlined
@@ -427,14 +1193,32 @@ namespace BARNEY_NS {
   __global__ __launch_bounds__(32*rtc::tc::WARPS)               \
   void rtc_cuda_run_##name##_m6(rtc::TraceInterface ti);
 #endif
+/* mode 8: triangles-only resolve, straight from the hit record
+   (Class::resolveTriangles), no TraceInterface state */
+#if RTC_DEVICE_CODE
+# define RTC_CUDA_RESOLVEKERNEL(name,Class)                     \
+  __global__ RTC_CUDA_RESOLVE_BOUNDS_TRI                        \
+  void rtc_cuda_run_##name##_m8(rtc::TraceInterface ti)         \
+  { Class::resolveTriangles(ti); }
+#else
+# define RTC_CUDA_RESOLVEKERNEL(name,Class)                     \
+  __global__ RTC_CUDA_RESOLVE_BOUNDS_TRI                        \
+  void rtc_cuda_run_##name##_m8(rtc::TraceInterface ti);
+#endif
 #define RTC_CUDA_TRACEKERNEL(name,Class)                        \
   RTC_CUDA_TCKERNEL(name,Class)                                 \
   RTC_CUDA_TRACEKERNEL_M(name,Class,0,)                         \
   RTC_CUDA_TRACEKERNEL_M(name,Class,1,RTC_CUDA_TRAVERSE_BOUNDS_USER) \
   RTC_CUDA_TRACEKERNEL_M(name,Class,2,)                         \
   RTC_CUDA_TRACEKERNEL_M(name,Class,3,RTC_CUDA_TRAVERSE_BOUNDS_TRI) \
-  RTC_CUDA_TRACEKERNEL_M(name,Class,4,)                         \
-  RTC_CUDA_TRACEKERNEL_M(name,Class,5,)
+  RTC_CUDA_TRACEKERNEL_M(name,Class,4,RTC_CUDA_FILTER_BOUNDS)   \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,5,RTC_CUDA_VOLUME_BOUNDS)   \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,7,RTC_CUDA_TRAVERSE_BOUNDS_TRI) \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,9,RTC_CUDA_TRAVERSE_BOUNDS_TRI) \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,12,RTC_CUDA_TRAVERSE_BOUNDS_USER) \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,13,__launch_bounds__(rtc::tri::BLOCK)) \
+  RTC_CUDA_RESOLVEKERNEL(name,Class)                            \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,15,RTC_CUDA_RESOLVE_BOUNDS_USER)
 
 /* Class::splitTraceMode(h_lpData) is a host function deciding, per
    launch: 0 = legacy kernel (m0); 1 = split pair m1 + m2; 3 = split pair
@@ -442,6 +1226,38 @@ namespace BARNEY_NS {
    the filtering traverse kernel (cut plane / coverage), m4 + m2; 5 = like
    4 plus macro-cell volumes, m5 + m2; 6 = tensor-core packet kernel for
    coherent rays in triangles-only worlds, m6 + m2 */
+#if BARNEY_TRAV_STATS
+# define BN_TRAV_STATS_REPORT(device)                                   \
+  {                                                                     \
+    unsigned long long h[4*32], s[4] = {0,0,0,0};                       \
+    cudaStreamSynchronize(device->stream);                              \
+    cudaMemcpyFromSymbol(h,::BARNEY_NS::rtc::g_travStats,sizeof(h));    \
+    for (int i = 0; i < 4*32; i++) s[i/32] += h[i];                     \
+    printf("TRAVSTATS rays %llu inner %llu leaves %llu tris %llu\n",   \
+           s[0],s[1],s[2],s[3]);                                        \
+    memset(h,0,sizeof(h));                                              \
+    cudaMemcpyToSymbol(::BARNEY_NS::rtc::g_travStats,h,sizeof(h));      \
+    void *rs = 0;                                                       \
+    cudaGetSymbolAddress(&rs,::BARNEY_NS::rtc::g_rayStat);              \
+    const char *dump = getenv("BN_TRAV_DUMP");                          \
+    static int dumpIdx = 0;                                             \
+    const size_t nr = std::min((size_t)n,(size_t)rtc::BN_STAT_MAXRAYS); \
+    if (dump) {                                                         \
+      std::vector<uint16_t> buf(4*nr);                                  \
+      for (int k = 0; k < 4; k++)                                       \
+        cudaMemcpy(buf.data()+k*nr,(uint16_t*)rs+k*rtc::BN_STAT_MAXRAYS, \
+                   nr*2,cudaMemcpyDeviceToHost);                        \
+      char fn[1024]; snprintf(fn,sizeof(fn),"%s_%03d.bin",dump,dumpIdx); \
+      FILE *f = fopen(fn,"wb");                                         \
+      if (f) { uint64_t m = nr; fwrite(&m,8,1,f);                       \
+               fwrite(buf.data(),2,4*nr,f); fclose(f); }                \
+    }                                                                   \
+    dumpIdx++;                                                          \
+    cudaMemset(rs,0,sizeof(uint16_t)*4*rtc::BN_STAT_MAXRAYS);           \
+  }
+#else
+# define BN_TRAV_STATS_REPORT(device)
+#endif
 #define RTC_CUDA_TRACE_LAUNCH(name,Class,nb,bs,device,ti,h_lpData)     \
   {                                                                     \
     const dim3 _nb{(unsigned)nb.x,(unsigned)nb.y,1u};                   \
@@ -455,15 +1271,43 @@ namespace BARNEY_NS {
         rtc_cuda_run_##name##_m6                                        \
           <<<(unsigned)(n/(32*rtc::tc::WARPS)),32*rtc::tc::WARPS,       \
           0,device->stream>>>(ti);                                      \
-      else if (_split == 3)                                             \
-        rtc_cuda_run_##name##_m3<<<_nb,_bs,0,device->stream>>>(ti);     \
+      else if (_split == 3) {                                           \
+        rtc_cuda_run_##name##_m3                                        \
+          <<<(unsigned)(n/rtc::tri::BLOCK),rtc::tri::BLOCK,             \
+          0,device->stream>>>(ti);                                      \
+        BN_TRAV_STATS_REPORT(device);                                   \
+      }                                                                 \
+      else if (_split == 7)                                             \
+        rtc_cuda_run_##name##_m7                                        \
+          <<<(unsigned)(n/rtc::tri::BLOCK),rtc::tri::BLOCK,             \
+          0,device->stream>>>(ti);                                      \
+      else if (_split == 9)                                             \
+        rtc_cuda_run_##name##_m9                                        \
+          <<<(unsigned)(n/rtc::tri::BLOCK),rtc::tri::BLOCK,             \
+          0,device->stream>>>(ti);                                      \
+      else if (_split == 12)                                            \
+        rtc_cuda_run_##name##_m12<<<_nb,_bs,0,device->stream>>>(ti);    \
+      else if (_split == 13)                                            \
+        rtc_cuda_run_##name##_m13                                       \
+          <<<(unsigned)(n/rtc::tri::BLOCK),rtc::tri::BLOCK,             \
+          0,device->stream>>>(ti);                                      \
       else if (_split == 4)                                             \
         rtc_cuda_run_##name##_m4<<<_nb,_bs,0,device->stream>>>(ti);     \
       else if (_split == 5)                                             \
         rtc_cuda_run_##name##_m5<<<_nb,_bs,0,device->stream>>>(ti);     \
       else                                                              \
         rtc_cuda_run_##name##_m1<<<_nb,_bs,0,device->stream>>>(ti);     \
-      rtc_cuda_run_##name##_m2<<<_nb,_bs,0,device->stream>>>(ti);       \
+      if (_split == 1 || _split == 12)                                  \
+        rtc_cuda_run_##name##_m15                                       \
+          <<<(unsigned)(n/BARNEY_RESOLVE_BLOCK),BARNEY_RESOLVE_BLOCK,   \
+          0,device->stream>>>(ti);                                      \
+      else if (_split == 3 || _split == 6 || _split == 7 || _split == 9 \
+          || _split == 13)                                              \
+        rtc_cuda_run_##name##_m8                                        \
+          <<<(unsigned)(n/BARNEY_RESOLVE_BLOCK),BARNEY_RESOLVE_BLOCK,   \
+          0,device->stream>>>(ti);                                      \
+      else                                                              \
+        rtc_cuda_run_##name##_m2<<<_nb,_bs,0,device->stream>>>(ti);     \
     } else {                                                            \
       rtc_cuda_run_##name##_m0<<<_nb,_bs,0,device->stream>>>(ti);       \
     }                                                                   \

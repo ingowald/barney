@@ -5,6 +5,9 @@
 #include "native/fb/TiledFB.h"
 #include "native/fb/FrameBuffer.h"
 #include "native/common/math.h"
+#include "native/FromEnv.h"
+#include <algorithm>
+#include <vector>
 
 namespace BARNEY_NS { 
   namespace native {
@@ -265,6 +268,7 @@ namespace BARNEY_NS {
     {
       SetActiveGPU forDuration(device);
       freeAndSetNull(device,tileDescs);
+      freeAndSetNull(device,tileLaunchOrder);
       freeAndSetNull(device,accumTiles);
       freeAndSetNull(device,auxTiles.primID);
       freeAndSetNull(device,auxTiles.instID);
@@ -383,6 +387,30 @@ namespace BARNEY_NS {
       if (appTileDescs)
         device->rtc->copyAsync(appTileDescs,tileDescs,
                                numActiveTilesThisGPU * sizeof(TileDesc));
+      // Morton launch order over this GPU's tile slots
+      if (numActiveTilesThisGPU > 0 && !FromEnv::explicitlyDisabled("tileMorton")) {
+        auto spread = [](uint32_t x) {
+          x &= 0xffff;
+          x = (x | (x << 8)) & 0x00ff00ff;
+          x = (x | (x << 4)) & 0x0f0f0f0f;
+          x = (x | (x << 2)) & 0x33333333;
+          x = (x | (x << 1)) & 0x55555555;
+          return x;
+        };
+        std::vector<std::pair<uint32_t,int>> keyed(numActiveTilesThisGPU);
+        for (int t = 0; t < numActiveTilesThisGPU; t++) {
+          const int tileID = t * device->globalSize() + device->globalRank();
+          const uint32_t tx = tileID % numTiles.x, ty = tileID / numTiles.x;
+          keyed[t] = { spread(tx) | (spread(ty) << 1), t };
+        }
+        std::sort(keyed.begin(),keyed.end());
+        std::vector<int> order(numActiveTilesThisGPU);
+        for (int t = 0; t < numActiveTilesThisGPU; t++) order[t] = keyed[t].second;
+        tileLaunchOrder
+          = (int *)device->rtc->allocMem(numActiveTilesThisGPU * sizeof(int));
+        device->rtc->copy(tileLaunchOrder,order.data(),
+                          numActiveTilesThisGPU * sizeof(int));
+      }
     }
 
   }

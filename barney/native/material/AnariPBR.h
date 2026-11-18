@@ -5,6 +5,9 @@
 #pragma once
 
 #include "native/packedBSDF/PackedBSDF.h"
+#ifndef BARNEY_MATERIAL_INLINE
+# define BARNEY_MATERIAL_INLINE inline
+#endif
 #include "native/material/HostMaterial.h"
 #include "native/packedBSDF/PhysicallyBased.h"
 #include <limits>
@@ -104,7 +107,7 @@ namespace BARNEY_NS {
 #ifdef USE_HIP
     __forceinline__ __rtc_device
 #else
-    inline __rtc_device
+    BARNEY_MATERIAL_INLINE __rtc_device
 #endif
     PackedBSDF AnariPBR::DD::createBSDF(const HitAttributes &hitData,
                                         const Sampler::DD *samplers,

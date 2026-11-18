@@ -150,7 +150,15 @@ macro(rtc_configure_source)
   foreach(src ${ARGN})
     get_filename_component(ext "${src}" EXT)
     if ((${ext} STREQUAL ".cu") OR (${ext} STREQUAL ".dev.cu"))
-      if (backend STREQUAL "cuda" OR backend STREQUAL "optix")
+      if (backend STREQUAL "cuda")
+        # the trace kernels inline every geometry program set; ptxas's
+        # optimizer constants then overflow the constant bank at device
+        # link ("uses too much data for compiler-generated constants")
+        set_source_files_properties(${src} PROPERTIES
+          LANGUAGE CUDA
+          COMPILE_OPTIONS "--expt-relaxed-constexpr;--extended-lambda;-rdc=true;-Xptxas;--disable-optimizer-constants"
+        )
+      elseif (backend STREQUAL "optix")
         set_source_files_properties(${src} PROPERTIES
           LANGUAGE CUDA
           COMPILE_OPTIONS "--expt-relaxed-constexpr;--extended-lambda;-rdc=true"

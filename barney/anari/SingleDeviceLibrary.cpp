@@ -2,6 +2,7 @@
 // CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "barneyDeviceConfig.h" // defines BARNEY_MPI
 #include "anari/Device.h"
 // anari
 #include "anari/backend/LibraryImpl.h"

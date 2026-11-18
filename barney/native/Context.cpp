@@ -73,6 +73,12 @@ namespace BARNEY_NS {
           // tensor-core trace (BARNEY_CONFIG=tcTrace=on) needs cluster
           // BLASes, built alongside the regular triangle BVHs
           rtc->buildClusterBLAS = FromEnv::enabled("tcTrace");
+          // contiguous triangle vertices for leaf tests (default on) and
+          // optional SAH triangle BVHs
+          rtc->buildTriangleSoup = !FromEnv::explicitlyDisabled("triSoup");
+          rtc->buildWideBVH = !FromEnv::explicitlyDisabled("triWide");
+          rtc->wideSAH = !FromEnv::explicitlyDisabled("wideSAH");
+          rtc->triangleSAH = FromEnv::enabled("triSAH");
 #endif
           int localDeviceRank = (int)allLocalDevices.size();
           Device *device 

@@ -18,6 +18,12 @@ namespace BARNEY_NS {
       return count;
     }
       
+    bool allBlasWide(Group *ig)
+    {
+      auto *instances = dynamic_cast<InstanceGroup *>(ig);
+      return instances && instances->allWide;
+    }
+
     rtc::AccelHandle getAccelHandle(Group *ig)
     { return ig->getDD(); }
     

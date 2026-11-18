@@ -254,6 +254,30 @@ namespace BARNEY_NS {
     }
 
     
+    bool ModelSlot::needsCoverageFilter() const
+    {
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &geom : group->geoms) {
+          if (!geom || !geom->isTriangleMesh()) continue;
+          auto material = geom->getMaterial();
+          if (material && !material->isOpaque()) return true;
+        }
+      }
+      return false;
+    }
+
+    bool ModelSlot::trianglesOnly() const
+    {
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &volume : group->volumes) if (volume) return false;
+        for (auto &geom : group->geoms)
+          if (geom && !geom->isTriangleMesh()) return false;
+      }
+      return true;
+    }
+
     int ModelSlot::splitTraceMode(bool cutPlaneActive) const
     {
       bool userGeoms = false;

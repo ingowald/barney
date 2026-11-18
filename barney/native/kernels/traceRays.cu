@@ -80,12 +80,37 @@ namespace BARNEY_NS {
             if (dd.splitTrace == 3 && currentGeneration == 0
                 && FromEnv::enabled("tcTrace"))
               dd.splitTrace = 6;
+#if BARNEY_RTC_CUDA
+            // triangles-only kernel: the wide-BVH one (3) needs every
+            // BLAS collapsed to 4-wide; otherwise the binary one (7)
+            if (dd.splitTrace == 3 && !model->allBlasWide(device))
+              dd.splitTrace = 7;
+            // filtering only for the cut plane (opaque materials): the
+            // plane test runs inline in the fast kernels instead of the
+            // generic filtering kernel m4 -- 9 = wide triangles-only,
+            // 12 = user-geometry kernel
+            if (dd.splitTrace == 4 && cutPlaneActive
+                && !model->needsCoverageFilter()) {
+              const int base = model->splitTraceMode(false);
+              if (base == 3 && model->allBlasWide(device)) dd.splitTrace = 9;
+              else if (base == 1) dd.splitTrace = 12;
+            }
+            // stochastic coverage in a triangles-only world: lean 4-wide
+            // traversal with the triangle filter per candidate (13)
+            if (dd.splitTrace == 4 && model->trianglesOnly()
+                && model->allBlasWide(device))
+              dd.splitTrace = 13;
+#endif
             // opaque, unfiltered, volume-free worlds: a shadow ray's first
             // hit decides occlusion (any-hit). Modes 4/5 keep closest-hit
             // (stochastic coverage and volume RNG depend on traversal).
+            // mode 4 qualifies when it only filters for the cut plane
+            // (deterministic); stochastic coverage needs closest-hit
             dd.shadowAnyHit
               = (dd.splitTrace == 1 || dd.splitTrace == 3
-                 || dd.splitTrace == 6)
+                 || dd.splitTrace == 6 || dd.splitTrace == 7
+                 || dd.splitTrace == 9 || dd.splitTrace == 12
+                 || (dd.splitTrace == 4 && !model->needsCoverageFilter()))
               && !FromEnv::explicitlyDisabled("shadowAnyHit");
           }
 

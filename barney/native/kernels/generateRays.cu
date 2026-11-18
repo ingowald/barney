@@ -62,14 +62,18 @@ namespace BARNEY_NS {
                          frame buffer owns on this device; rays
                          should only get generated for these tiles */
                        TileDesc *tileDescs,
-                       bool enablePerRayDebug
+                       bool enablePerRayDebug,
+                       /*! block -> tile slot (Morton order); may be null */
+                       const int *tileLaunchOrder
                        )
 #if !RTC_DEVICE_CODE
     ;
 #else
     {
       // ------------------------------------------------------------------
-      int tileID   = rt.getBlockIdx().x;
+      int tileID   = tileLaunchOrder
+        ? tileLaunchOrder[rt.getBlockIdx().x]
+        : rt.getBlockIdx().x;
       int lPixelID = rt.getThreadIdx().x;
 
       // if (tileID == 0 && lPixelID == 0)
@@ -255,11 +259,18 @@ namespace BARNEY_NS {
                                bgColor.z,
                                bgColor.w);
       state.throughput = 1.f;
+#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
+      const int pos = warpAppend(d_count);
+      storeVec(rayQueue.rays+pos,ray);
+      storeVec(rayQueue.states+pos,state);
+      storeVec(rayQueue.hitIDs+pos,HitIDs{BARNEY_INF,-1,-1,-1});
+#else
       int pos = rt.atomicAdd(d_count,1);
 
       rayQueue.rays[pos] = ray;
       rayQueue.states[pos] = state;
       rayQueue.hitIDs[pos] = {BARNEY_INF,-1,-1,-1};
+#endif
     }
 #endif
   
@@ -308,7 +319,8 @@ namespace BARNEY_NS {
                      device->rayQueue->_d_nextWritePos,
                      device->rayQueue->receiveAndShadeWriteQueue,
                      devFB->tileDescs,
-                     enablePerRayDebug
+                     enablePerRayDebug,
+                     devFB->tileLaunchOrder
                      );
       }
       // ------------------------------------------------------------------

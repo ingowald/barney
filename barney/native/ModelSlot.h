@@ -59,6 +59,13 @@ namespace BARNEY_NS {
           opaque materials on user geometry (their coverage logic is not
           split yet). */
       int splitTraceMode(bool cutPlaneActive) const;
+      /*! some triangle mesh has a non-opaque material: the filtering
+          kernels (modes 4/5) then run stochastic coverage, whose RNG
+          advances with traversal order, so shadow rays must not stop at
+          their first accepted hit */
+      bool needsCoverageFilter() const;
+      /*! every geometry is a triangle mesh, no volumes */
+      bool trianglesOnly() const;
 
       rtc::AccelHandle getInstanceAccel(Device *device)
       {
@@ -67,6 +74,14 @@ namespace BARNEY_NS {
           return 0;
         return rtc::getAccelHandle(pld->instanceGroup);
       }
+#if BARNEY_RTC_CUDA
+      /*! every BLAS of this slot's world has a 4-wide BVH */
+      bool allBlasWide(Device *device)
+      {
+        auto *pld = getPLD(device);
+        return pld && pld->instanceGroup && rtc::allBlasWide(pld->instanceGroup);
+      }
+#endif
     
       struct PLD {
         rtc::Group *instanceGroup = 0;

@@ -24,6 +24,12 @@ namespace BARNEY_NS {
         TYPE_Glass
       } Type;
 
+/* the trace kernels' TU defines BARNEY_MATERIAL_INLINE as __forceinline__
+   so the register-capped resolve kernel (m8) has no real calls; other TUs
+   keep plain inline (forcing it everywhere breaks the device link) */
+#ifndef BARNEY_MATERIAL_INLINE
+# define BARNEY_MATERIAL_INLINE inline
+#endif
 #if RTC_DEVICE_CODE
       inline __rtc_device
       PackedBSDF createBSDF(const HitAttributes &hitData,
@@ -59,7 +65,7 @@ namespace BARNEY_NS {
     };
 
 #if RTC_DEVICE_CODE
-    inline __rtc_device
+    BARNEY_MATERIAL_INLINE __rtc_device
     PackedBSDF DeviceMaterial::createBSDF(const HitAttributes &hitData,
                                           const Sampler::DD *samplers,
                                           bool dbg) const
@@ -80,7 +86,7 @@ namespace BARNEY_NS {
       return packedBSDF::Invalid();
     }
 
-    inline __rtc_device
+    BARNEY_MATERIAL_INLINE __rtc_device
     float DeviceMaterial::rawOpacity(const HitAttributes &hitData,
                                      const Sampler::DD *samplers,
                                      bool dbg) const
@@ -96,7 +102,30 @@ namespace BARNEY_NS {
       return 1.f;
     }
 
-    inline __rtc_device
+    /*! coverage() when it does not depend on the hit (opaque, or matte /
+        PBR with constant base color and opacity); -1 when it needs the
+        hit attributes. Lets the filtering kernels skip building them. */
+    inline __rtc_device float constantCoverage(const DeviceMaterial &m)
+    {
+      using PMP = PossiblyMappedParameter;
+      if (m.alphaMode == AlphaMode::Opaque) return 1.f;
+      float op;
+      if (m.type == DeviceMaterial::TYPE_AnariMatte
+          && m.anariMatte.color.type == PMP::VALUE
+          && m.anariMatte.opacity.type == PMP::VALUE)
+        op = m.anariMatte.color.value.w * m.anariMatte.opacity.value.x;
+      else if (m.type == DeviceMaterial::TYPE_AnariPBR
+               && m.anariPBR.baseColor.type == PMP::VALUE
+               && m.anariPBR.opacity.type == PMP::VALUE)
+        op = m.anariPBR.baseColor.value.w * m.anariPBR.opacity.value.x;
+      else
+        return -1.f;
+      if (m.alphaMode == AlphaMode::Mask)
+        return (op < m.alphaCutoff) ? 0.f : 1.f;
+      return clamp(op, 0.f, 1.f);
+    }
+
+    BARNEY_MATERIAL_INLINE __rtc_device
     float DeviceMaterial::coverage(const HitAttributes &hitData,
                                    const Sampler::DD *samplers,
                                    bool dbg) const
@@ -112,7 +141,7 @@ namespace BARNEY_NS {
       return clamp(opacity, 0.f, 1.f);
     }
 
-    inline __rtc_device
+    BARNEY_MATERIAL_INLINE __rtc_device
     void DeviceMaterial::setHit(Ray &ray,
                                 const HitAttributes &hitData,
                                 const Sampler::DD *samplers,

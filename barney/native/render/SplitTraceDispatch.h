@@ -10,6 +10,7 @@
 /* only the cuda backend's split trace kernels use these; keep the program
    headers out of other backends' trace modules */
 # include "native/geometry/SpheresIntersect.h"
+# include "native/geometry/SpheresPrograms.h"
 # include "native/geometry/CylindersPrograms.h"
 # include "native/geometry/ConesPrograms.h"
 # include "native/geometry/CapsulesPrograms.h"
@@ -56,6 +57,31 @@ namespace BARNEY_NS {
         }
       }
 
+      /*! resolve kernel (mode 2), triangle groups: shade the recorded
+          hit by calling the (only) triangle program set inline; the
+          function-pointer path pins m2 at the full register file */
+      /*! user-geometry resolve (mode 15): the kind's resolve program
+          inline, instead of m2's function pointer (254 registers and
+          instruction-cache thrash across program sets) */
+      static __forceinline__ __rtc_device
+      bool resolveUser(int kind, rtc::TraceInterface &ti)
+      {
+        switch (kind) {
+        case SPLIT_KIND_SPHERES:   SpheresPrograms::resolve(ti);   return true;
+        case SPLIT_KIND_CYLINDERS: CylindersPrograms::resolve(ti); return true;
+        case SPLIT_KIND_CONES:     ConesPrograms::resolve(ti);     return true;
+        case SPLIT_KIND_CAPSULES:  CapsulesPrograms::resolve(ti);  return true;
+        default: return false;
+        }
+      }
+
+      static __forceinline__ __rtc_device
+      bool resolveTriangles(rtc::TraceInterface &ti)
+      {
+        TrianglesPrograms::resolve(ti);
+        return true;
+      }
+
       /*! surfaces and macro-cell volumes (mode 5 only: the field
           samplers are large, so the surface-only kernels never see
           them) */
@@ -96,11 +122,13 @@ namespace BARNEY_NS {
           geometry is only ever opaque here (host check), so only the cut
           plane applies -- except volumes, which the legacy path does not
           clip either. */
+      template<bool FAST = false>
       static inline __rtc_device
       void filterHit(int kind, bool isTriangles, rtc::TraceInterface &ti)
       {
         if (isTriangles) {
-          TrianglesPrograms::filter(ti);
+          if constexpr (FAST) TrianglesPrograms::filterFast(ti);
+          else TrianglesPrograms::filter(ti);
           return;
         }
         if (isVolumeSplitKind(kind))
