@@ -37,7 +37,8 @@ namespace BARNEY_NS {
       };
     };
 
-    struct HitOnly {
+    /*! padded to 112 B so the all-to-all kernels move it as 16-byte vectors */
+    struct alignas(16) HitOnly {
       float tHit;
       vec3f       P;
       vec3h       shadingNormal;

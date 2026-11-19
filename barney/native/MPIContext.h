@@ -19,6 +19,11 @@ namespace BARNEY_NS {
                  const Comm &workersComm,
                  const std::vector<DataGroupDescriptor> &dataGroupsOnThisContext);
       virtual ~MPIContext();
+      /*! NCCL communicator over all ranks (ncclComm_t), set by the
+          all2all:nccl/lsa global trace; when set, DistFB gathers its
+          tiles with NCCL too, so no device buffer goes through MPI (a
+          non-CUDA-aware MPI is enough) */
+      void *ncclComm = nullptr;
     
       static WorkerTopo::SP
       makeTopo(const Comm &worldComm,

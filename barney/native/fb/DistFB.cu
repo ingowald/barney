@@ -5,6 +5,10 @@
 #include "barney/native/fb/DistFB.h"
 #include "barney/native/MPIContext.h"
 #include "barney/native/common/math.h"
+#if BARNEY_HAVE_NCCL
+# include <nccl.h>
+#endif
+#include <functional>
 
 namespace BARNEY_NS {
   namespace native {
@@ -111,38 +115,84 @@ namespace BARNEY_NS {
 #endif
 
 
+    /*! owner gathers every GPU's tile array (owner GPU g's slice at
+        recvBase + first[g], count[g] tiles). The owner's own GPUs copy
+        device-to-device (Open MPI copies a GPU buffer sent to its own
+        rank in 16-KB host-staged chunks); other ranks use NCCL when the
+        context has a communicator (one GPU per rank: NCCL rank = world
+        rank; no device buffer through MPI), else MPI. */
+    template<typename T>
+    static void gatherToOwner(MPIContext *context, DevGroup *devices,
+                              bool isOwner, int owningRank,
+                              const std::vector<int> &first,
+                              const std::vector<int> &count, int numGPUs,
+                              T *recvBase,
+                              const std::function<const T *(Device *)> &src,
+                              const std::function<int(Device *)> &srcCount)
+    {
+      auto &world = context->world;
+      auto topo = context->topo;
+      auto isMyGPU = [&](int g) { return topo->allDevices[g].worldRank == world.rank; };
+      const bool ownerIsMe = isOwner;
+      // own GPUs: local copies
+      if (ownerIsMe && context->isActiveWorker)
+        for (auto device : *devices) {
+          const int n = srcCount(device);
+          if (n) device->rtc->copy(recvBase + first[topo->myOffset + device->contextRank()],
+                                   src(device),n*sizeof(T));
+        }
+#if BARNEY_HAVE_NCCL
+      if (context->ncclComm) {
+        ncclComm_t comm = (ncclComm_t)context->ncclComm;
+        Device *dev = devices->get(0);
+        SetActiveGPU forDuration(dev);
+        auto check = [](ncclResult_t r) {
+          if (r != ncclSuccess)
+            throw std::runtime_error(std::string("NCCL error in DistFB: ")+ncclGetErrorString(r));
+        };
+        check(ncclGroupStart());
+        if (isOwner)
+          for (int g = 0; g < numGPUs; g++)
+            if (!isMyGPU(g) && count[g])
+              check(ncclRecv(recvBase + first[g],count[g]*sizeof(T),ncclUint8,
+                             topo->allDevices[g].worldRank,comm,dev->rtc->stream));
+        if (context->isActiveWorker && !ownerIsMe)
+          for (auto device : *devices) {
+            const int n = srcCount(device);
+            if (n) check(ncclSend(src(device),n*sizeof(T),ncclUint8,owningRank,
+                                  comm,device->rtc->stream));
+          }
+        check(ncclGroupEnd());
+        dev->rtc->sync();
+        return;
+      }
+#endif
+      std::vector<MPI_Request> reqs;
+      if (isOwner)
+        for (int g = 0; g < numGPUs; g++) {
+          if (isMyGPU(g)) continue;
+          auto thisDev = &topo->allDevices[g];
+          MPI_Request r;
+          world.recv(thisDev->worldRank,thisDev->local,recvBase + first[g],count[g],r);
+          reqs.push_back(r);
+        }
+      if (context->isActiveWorker && !ownerIsMe)
+        for (auto device : *devices) {
+          MPI_Request r;
+          world.send(owningRank,device->contextRank(),src(device),srcCount(device),r);
+          reqs.push_back(r);
+        }
+      for (auto &r : reqs) world.wait(r);
+    }
+
     void DistFB::gatherMotionChannel()
     {
-      std::vector<MPI_Request> recv_requests(isOwner ? ownerGather.numGPUs : 0);
-      std::vector<MPI_Request> send_requests(context->isActiveWorker ? devices->size() : 0);
-
-      if (isOwner) {
-        MotionChannelTile *mv_recv = gatheredTilesOnOwner.auxChannelTiles.motion;
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) {
-          auto thisDev = &context->topo->allDevices[ggID];
-          context->world.recv(thisDev->worldRank, thisDev->local,
-                              mv_recv + ownerGather.firstTileOnGPU[ggID],
-                              ownerGather.numTilesOnGPU[ggID],
-                              recv_requests[ggID]);
-        }
-      }
-      if (context->isActiveWorker) {
-        for (auto device : *devices) {
-          SetActiveGPU forDuration(device);
-          auto tiledFB = getFor(device);
-          MotionChannelTile *mv_send = tiledFB->auxTiles.motion;
-          context->world.send(owningRank, device->contextRank(),
-                              mv_send,
-                              tiledFB->numActiveTilesThisGPU,
-                              send_requests[device->contextRank()]);
-        }
-      }
-      if (isOwner)
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++)
-          context->world.wait(recv_requests[ggID]);
-      if (context->isActiveWorker)
-        for (auto device : *devices)
-          context->world.wait(send_requests[device->contextRank()]);
+      gatherToOwner<MotionChannelTile>
+        (context,devices.get(),isOwner,owningRank,
+         ownerGather.firstTileOnGPU,ownerGather.numTilesOnGPU,ownerGather.numGPUs,
+         isOwner ? gatheredTilesOnOwner.auxChannelTiles.motion : nullptr,
+         [&](Device *d) -> const MotionChannelTile * { return getFor(d)->auxTiles.motion; },
+         [&](Device *d) { return getFor(d)->numActiveTilesThisGPU; });
     }
 
     void DistFB::writeMotionChannel(void *stagingArea)
@@ -165,97 +215,22 @@ namespace BARNEY_NS {
       one gpu) and possibly some mpi communication (distFB) */
     void DistFB::gatherAuxChannel(BNFrameBufferChannel channel)
     {
-      // ------------------------------------------------------------------
-      // gather all (packed) tiles from all clients
-      // ------------------------------------------------------------------
-      std::vector<MPI_Request> recv_requests(isOwner
-                                             ?ownerGather.numGPUs
-                                             :0);
-      std::vector<MPI_Request> send_requests(context->isActiveWorker
-                                             ?devices->size()
-                                             :0);
-      // ------------------------------------------------------------------
-      // trigger all sends and receives - for gpu descs
-      // ------------------------------------------------------------------
-      if (isOwner) {
-        AuxChannelTile *aux_recv = 0;
+      auto pick = [channel](auto &tiles) -> AuxChannelTile * {
         switch(channel) {
-        case BN_FB_DEPTH:
-          aux_recv = gatheredTilesOnOwner.auxChannelTiles.depth;
-          break;
-        case BN_FB_PRIMID:
-          aux_recv = gatheredTilesOnOwner.auxChannelTiles.primID;
-          break;
-        case BN_FB_INSTID:
-          aux_recv = gatheredTilesOnOwner.auxChannelTiles.instID;
-          break;
-        case BN_FB_OBJID:
-          aux_recv = gatheredTilesOnOwner.auxChannelTiles.objID;
-          break;
+        case BN_FB_DEPTH:  return tiles.depth;
+        case BN_FB_PRIMID: return tiles.primID;
+        case BN_FB_INSTID: return tiles.instID;
+        case BN_FB_OBJID:  return tiles.objID;
         default:
           throw std::runtime_error("unsupported aux channel in sending aux!?");
-        };
-
-        /* OWNER: create receive requests for all compressed tiles from
-           all ranks. this also include the ones we send from our own
-           GPUs, so do NOT wait here */
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) {
-          auto thisDev = &context->topo->allDevices[ggID];
-          context->world.recv(thisDev->worldRank,
-                              thisDev->local,
-                              aux_recv+ownerGather.firstTileOnGPU[ggID],
-                              ownerGather.numTilesOnGPU[ggID],
-                              recv_requests[ggID]);
-          // int rankOfGPU = ggID / context->gpusPerWorker;
-          // int localID   = ggID % context->gpusPerWorker;
-          // context->world.recv(context->worldRankOfWorker[rankOfGPU],localID,
-          //                     aux_recv+ownerGather.firstTileOnGPU[ggID],
-          //                     ownerGather.numTilesOnGPU[ggID],
-          //                     recv_requests[ggID]);
         }
-      }
-    
-      if (context->isActiveWorker) {
-        /* worker: compress all local tiles (on all gpus), and trigger
-           send requests to transfer those to master */
-        for (auto device : *devices) {
-          SetActiveGPU forDuration(device);
-          auto tiledFB = getFor(device);
-          auto pld = getPLD(device);
-          AuxChannelTile *aux_send = 0;
-          switch(channel) {
-          case BN_FB_DEPTH:
-            aux_send = tiledFB->auxTiles.depth;
-            break;
-          case BN_FB_PRIMID:
-            aux_send = tiledFB->auxTiles.primID;
-            break;
-          case BN_FB_INSTID:
-            aux_send = tiledFB->auxTiles.instID;
-            break;
-          case BN_FB_OBJID:
-            aux_send = tiledFB->auxTiles.objID;
-            break;
-          default:
-            throw std::runtime_error("unsupported aux channel in sending aux!?");
-          };
-          context->world.send(owningRank,device->contextRank(),
-                              aux_send,
-                              tiledFB->numActiveTilesThisGPU,
-                              send_requests[device->contextRank()]);
-        }
-      }
-      // ------------------------------------------------------------------
-      // wait for all send/recv requests to complete - master should
-      // then have all tiles from all gpus, in compressed form
-      // ------------------------------------------------------------------
-      if (isOwner)
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) 
-          context->world.wait(recv_requests[ggID]);
-    
-      if (context->isActiveWorker)
-        for (auto device : *devices)
-          context->world.wait(send_requests[device->contextRank()]);
+      };
+      gatherToOwner<AuxChannelTile>
+        (context,devices.get(),isOwner,owningRank,
+         ownerGather.firstTileOnGPU,ownerGather.numTilesOnGPU,ownerGather.numGPUs,
+         isOwner ? pick(gatheredTilesOnOwner.auxChannelTiles) : nullptr,
+         [&](Device *d) -> const AuxChannelTile * { return pick(getFor(d)->auxTiles); },
+         [&](Device *d) { return getFor(d)->numActiveTilesThisGPU; });
     }
 
 
@@ -301,49 +276,8 @@ namespace BARNEY_NS {
       // ------------------------------------------------------------------
       // gather all (packed) tiles from all clients
       // ------------------------------------------------------------------
-      std::vector<MPI_Request> recv_requests(isOwner
-                                             ?((needNormals?2:1)*ownerGather.numGPUs)
-                                             :0);
-      std::vector<MPI_Request> send_requests((needNormals?2:1)*devices->size());
-      // ------------------------------------------------------------------
-      // trigger all sends and receives - for gpu descs
-      // ------------------------------------------------------------------
-      if (isOwner) {
-        /* OWNER: create receive requests for all compressed tiles from
-           all ranks. this also include the ones we send from our own
-           GPUs, so do NOT wait here */
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) {
-          auto thisDev = &context->topo->allDevices[ggID];
-          context->world.recv(thisDev->worldRank,thisDev->local,
-                              gatheredTilesOnOwner.compressedColorTiles
-                              +ownerGather.firstTileOnGPU[ggID],
-                              ownerGather.numTilesOnGPU[ggID],
-                              recv_requests[ggID]);
-          if (needNormals)
-            context->world.recv(thisDev->worldRank,thisDev->local,
-                                gatheredTilesOnOwner.compressedNormalTiles
-                                +ownerGather.firstTileOnGPU[ggID],
-                                ownerGather.numTilesOnGPU[ggID],
-                                recv_requests[ownerGather.numGPUs+ggID]);
-          // int rankOfGPU = ggID / context->gpusPerWorker;
-          // int localID   = ggID % context->gpusPerWorker;
-          // context->world.recv(context->worldRankOfWorker[rankOfGPU],localID,
-          //                     gatheredTilesOnOwner.compressedColorTiles
-          //                     +ownerGather.firstTileOnGPU[ggID],
-          //                     ownerGather.numTilesOnGPU[ggID],
-          //                     recv_requests[ggID]);
-          // if (needNormals)
-          //   context->world.recv(context->worldRankOfWorker[rankOfGPU],localID,
-          //                       gatheredTilesOnOwner.compressedNormalTiles
-          //                       +ownerGather.firstTileOnGPU[ggID],
-          //                       ownerGather.numTilesOnGPU[ggID],
-          //                       recv_requests[ownerGather.numGPUs+ggID]);
-        }
-      }
-    
       if (context->isActiveWorker) {
-        /* worker: compress all local tiles (on all gpus), and trigger
-           send requests to transfer those to master */
+        /* worker: compress all local tiles (on all gpus) */
         for (auto device : *devices) {
           SetActiveGPU forDuration(device);
           auto tiledFB = getFor(device);
@@ -357,39 +291,21 @@ namespace BARNEY_NS {
           };
           pld->compressTiles->launch(tiledFB->numActiveTilesThisGPU,pixelsPerTile,&kernel);
         }
-        for (auto device : *devices) {
-          SetActiveGPU forDuration(device);
-          auto tiledFB = getFor(device);
-          auto pld = getPLD(device);
-          device->sync();
-          context->world.send(owningRank,device->contextRank(),
-                              pld->localSend.compressedColorTiles,
-                              tiledFB->numActiveTilesThisGPU,
-                              send_requests[device->contextRank()]);
-          if (needNormals)
-            context->world.send(owningRank,device->contextRank(),
-                                pld->localSend.compressedNormalTiles,
-                                tiledFB->numActiveTilesThisGPU,
-                                send_requests[devices->size()+device->contextRank()]);
-        }
+        for (auto device : *devices) device->sync();
       }
-      // ------------------------------------------------------------------
-      // wait for all send/recv requests to complete - master should
-      // then have all tiles from all gpus, in compressed form
-      // ------------------------------------------------------------------
-      if (isOwner)
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) {
-          context->world.wait(recv_requests[ggID]);
-          if (needNormals)
-            context->world.wait(recv_requests[ownerGather.numGPUs+ggID]);
-        }
-    
-      if (context->isActiveWorker)
-        for (auto device : *devices) {
-          context->world.wait(send_requests[device->contextRank()]);
-          if (needNormals)
-            context->world.wait(send_requests[devices->size()+device->contextRank()]);
-        }
+      gatherToOwner<CompressedColorTile>
+        (context,devices.get(),isOwner,owningRank,
+         ownerGather.firstTileOnGPU,ownerGather.numTilesOnGPU,ownerGather.numGPUs,
+         isOwner ? gatheredTilesOnOwner.compressedColorTiles : nullptr,
+         [&](Device *d) -> const CompressedColorTile * { return getPLD(d)->localSend.compressedColorTiles; },
+         [&](Device *d) { return getFor(d)->numActiveTilesThisGPU; });
+      if (needNormals)
+        gatherToOwner<CompressedNormalTile>
+          (context,devices.get(),isOwner,owningRank,
+           ownerGather.firstTileOnGPU,ownerGather.numTilesOnGPU,ownerGather.numGPUs,
+           isOwner ? gatheredTilesOnOwner.compressedNormalTiles : nullptr,
+           [&](Device *d) -> const CompressedNormalTile * { return getPLD(d)->localSend.compressedNormalTiles; },
+           [&](Device *d) { return getFor(d)->numActiveTilesThisGPU; });
     
       // ------------------------------------------------------------------
       // all (packed) tiles received; unpack (on owner only)
@@ -640,37 +556,14 @@ namespace BARNEY_NS {
       }
     
       // ------------------------------------------------------------------
-      // trigger all sends and receives - for gpu descs
+      // gather the tile descriptors (device arrays)
       // ------------------------------------------------------------------
-      if (isOwner)  {
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) {
-          auto thisDev = &context->topo->allDevices[ggID];
-          context->world.recv(thisDev->worldRank,thisDev->local,
-                              gatheredTilesOnOwner.tileDescs+ownerGather.firstTileOnGPU[ggID],
-                              ownerGather.numTilesOnGPU[ggID],
-                              recv_requests[ggID]);
-        }
-      }
-
-      if (context->isActiveWorker)
-        for (auto device : *devices)  {
-          context->world.send(owningRank,
-                              device->contextRank(),
-                              getFor(device)->tileDescs,
-                              getFor(device)->numActiveTilesThisGPU,
-                              send_requests[device->contextRank()]);
-        }
-
-      // ------------------------------------------------------------------
-      // and wait for those to complete
-      // ------------------------------------------------------------------
-      if (isOwner)
-        for (int ggID = 0; ggID < ownerGather.numGPUs; ggID++) 
-          context->world.wait(recv_requests[ggID]);
-    
-      if (context->isActiveWorker)
-        for (int localID=0;localID<tilesOnGPU.size();localID++)
-          context->world.wait(send_requests[localID]);
+      gatherToOwner<TileDesc>
+        (context,devices.get(),isOwner,owningRank,
+         ownerGather.firstTileOnGPU,ownerGather.numTilesOnGPU,ownerGather.numGPUs,
+         isOwner ? gatheredTilesOnOwner.tileDescs : nullptr,
+         [&](Device *d) -> const TileDesc * { return getFor(d)->tileDescs; },
+         [&](Device *d) { return getFor(d)->numActiveTilesThisGPU; });
     }
   
     RTC_EXPORT_COMPUTE1D(unpackTiles,UnpackTiles);

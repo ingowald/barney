@@ -245,6 +245,20 @@ if (BARNEY_MPI)
   endif()
 endif()
 
+# NCCL for the all-to-all ray/hit exchange (BARNEY_CONFIG=all2all:nccl);
+# NCCL_ROOT = install prefix with include/nccl.h and lib/libnccl.so
+option(BARNEY_NCCL "NCCL ray/hit exchange in all-to-all global trace (needs BARNEY_MPI)" OFF)
+if (BARNEY_NCCL)
+  find_path(NCCL_INCLUDE_DIR nccl.h HINTS ${NCCL_ROOT}/include $ENV{NCCL_ROOT}/include)
+  find_library(NCCL_LIBRARY nccl HINTS ${NCCL_ROOT}/lib $ENV{NCCL_ROOT}/lib)
+  if (BARNEY_MPI AND NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
+    message("#barney: NCCL found (${NCCL_LIBRARY})")
+  else()
+    message("#barney: NCCL requested, but MPI or NCCL not found... disabling")
+    set(BARNEY_NCCL OFF)
+  endif()
+endif()
+
 
 # ==================================================================
 # actual build config
