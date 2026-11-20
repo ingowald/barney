@@ -42,3 +42,4 @@ samples/advanced/optix7course/models/
 .codex
 
 log
+!perf/scripts/build_*.sh
