@@ -14,10 +14,16 @@
 namespace BARNEY_NS {
 namespace native {
 
-/* register cap (CUDA): 174 regs left it at 11% occupancy, latency-bound */
+/* register cap (CUDA): 174 regs left it at 11% occupancy, latency-bound.
+   3 blocks of 128 (168 regs, 72 B spill): 10 warps/SM instead of 7; with the
+   warp-aggregated append below, gen 0/1 shading -16%/-17% (round 19) */
+/* 1: one queue-counter atomic per warp (layout as per-thread appends) */
+#ifndef BARNEY_SHADE_WARP_APPEND
+# define BARNEY_SHADE_WARP_APPEND 1
+#endif
 #if BARNEY_RTC_CUDA
 # ifndef BARNEY_SHADE_MIN_BLOCKS
-#  define BARNEY_SHADE_MIN_BLOCKS 1
+#  define BARNEY_SHADE_MIN_BLOCKS 3
 # endif
 # define BARNEY_SHADE_BOUNDS __launch_bounds__(128,BARNEY_SHADE_MIN_BLOCKS)
 #else
@@ -41,6 +47,10 @@ __rtc_global BARNEY_SHADE_BOUNDS void _shadeRays(const rtc::ComputeInterface &rt
 #else
 {
   const int tid = rt.getThreadIdx().x + rt.getBlockIdx().x * rt.getBlockDim().x;
+#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE && BARNEY_SHADE_WARP_APPEND
+  // lanes with a ray (before the early exit: all 32 lanes are here)
+  const unsigned live = __ballot_sync(0xffffffffu, tid < numRays);
+#endif
   if (tid >= numRays)
     return;
 #if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
@@ -70,7 +80,34 @@ __rtc_global BARNEY_SHADE_BOUNDS void _shadeRays(const rtc::ComputeInterface &rt
   if (ray.crosshair && !ray.dbg())
     fragment = vec3f(1.f, 0.f, 0.f);
 #endif
-#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
+#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE && BARNEY_SHADE_WARP_APPEND
+  {
+    // one queue-counter atomic per warp instead of up to two per thread
+    // (the per-thread appends serialized on the counter: 27% of the
+    // kernel's stall samples). Layout as the per-thread atomics give it:
+    // the warp's shadow rays in lane order, then its bounce rays
+    const bool hasShadow = shadowRay.tMax > 0.f, hasBounce = ray.tMax > 0.f;
+    const unsigned ms = __ballot_sync(live, hasShadow);
+    const unsigned mb = __ballot_sync(live, hasBounce);
+    const int lane = rt.getThreadIdx().x & 31;
+    const unsigned lt = (1u << lane) - 1u;
+    const int ns = __popc(ms), nbn = __popc(mb);
+    const int leader = __ffs(live) - 1;
+    int base = 0;
+    if (lane == leader && ns + nbn > 0) base = ::atomicAdd(d_nextWritePos, ns + nbn);
+    base = __shfl_sync(live, base, leader);
+    if (hasShadow) {
+      const int pos = base + __popc(ms & lt);
+      storeVec(writeQueue.rays+pos,shadowRay);
+      storeVec(writeQueue.states+pos,shadowState);
+    }
+    if (hasBounce) {
+      const int pos = base + ns + __popc(mb & lt);
+      storeVec(writeQueue.rays+pos,ray);
+      storeVec(writeQueue.states+pos,state);
+    }
+  }
+#elif BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
   // per-thread atomics keep the queue order the trace kernels were tuned
   // on (warp-aggregated appends regrouped shadow/bounce rays and made the
   // filtering kernel m4 3% slower on mixed+cut)

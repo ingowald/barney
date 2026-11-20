@@ -215,6 +215,10 @@ target_link_libraries(barney_${backend}_static PUBLIC
   $<BUILD_INTERFACE:barney_${backend}_programs>
   $<BUILD_INTERFACE:barney_config_${backend}>
 )
+if (TARGET barney_${backend}_programs_wp)
+  target_link_libraries(barney_${backend}_static PUBLIC
+    $<BUILD_INTERFACE:barney_${backend}_programs_wp>)
+endif()
 if (BARNEY_MPI)
   target_link_libraries(barney_${backend}_static PUBLIC MPI::MPI_CXX)
 endif()

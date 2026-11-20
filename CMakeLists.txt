@@ -154,9 +154,17 @@ macro(rtc_configure_source)
         # the trace kernels inline every geometry program set; ptxas's
         # optimizer constants then overflow the constant bank at device
         # link ("uses too much data for compiler-generated constants")
+        # BARNEY_TRACE_WHOLE_PROGRAM: the trace kernels' file without
+        # relocatable device code (ptxas allows shared-memory register
+        # spilling only in whole-program mode)
+        if (BARNEY_TRACE_WHOLE_PROGRAM AND src MATCHES "traceRays.dev.cu")
+          set(_rdc "-rdc=false")
+        else()
+          set(_rdc "-rdc=true")
+        endif()
         set_source_files_properties(${src} PROPERTIES
           LANGUAGE CUDA
-          COMPILE_OPTIONS "--expt-relaxed-constexpr;--extended-lambda;-rdc=true;-Xptxas;--disable-optimizer-constants"
+          COMPILE_OPTIONS "--expt-relaxed-constexpr;--extended-lambda;${_rdc};-Xptxas;--disable-optimizer-constants"
         )
       elseif (backend STREQUAL "optix")
         set_source_files_properties(${src} PROPERTIES

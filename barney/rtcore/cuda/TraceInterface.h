@@ -13,6 +13,15 @@
 #include "rtcore/cudaCommon/Device.h"
 
 #include <cuBQL/bvh.h>
+#if defined(__CUDACC__)
+# include <cuda_pipeline.h>
+# include <cuda/barrier>
+# include <cuda/ptx>
+#endif
+#if defined(__CUDACC__) && BARNEY_TRI_TREELET
+# include <cub/cub.cuh>
+# include <algorithm>
+#endif
 #include <cuBQL/math/Ray.h>
 #include <cuBQL/queries/triangleData/Triangle.h>
 #include <cuBQL/queries/triangleData/math/rayTriangleIntersections.h>
@@ -84,6 +93,27 @@ namespace BARNEY_NS {
 # define BN_TRAV_STAT(i)
 # define BN_TRAV_RAYFLAGS(f)
 #endif
+/* BARNEY_TRAV_PATHDUMP: record the visit sequence of the first
+   BN_PD_RAYS rays of every m3 launch (treelet model, tcrt/sol/treelet):
+   per BLAS walk 0xffffffff, tree id (wide array address >> 7), then each
+   visited ref (inner node index, or leaf ref) */
+#ifndef BARNEY_TRAV_PATHDUMP
+# define BARNEY_TRAV_PATHDUMP 0
+#endif
+#if BARNEY_TRAV_PATHDUMP
+    enum { BN_PD_RAYS = 1<<21, BN_PD_LEN = 128 };
+    static __device__ uint32_t *g_pathBuf;   // cudaMalloc'd (BN_PATH_PREPARE)
+    static __device__ uint32_t g_pathLen[BN_PD_RAYS];
+# define BN_PATH(v)                                                     \
+    { const uint32_t g_ = blockIdx.x*blockDim.x+threadIdx.x;            \
+      if (g_ < BN_PD_RAYS) {                                            \
+        const uint32_t n_ = ::BARNEY_NS::rtc::g_pathLen[g_];            \
+        if (n_ < BN_PD_LEN)                                             \
+          ::BARNEY_NS::rtc::g_pathBuf[(size_t)g_*BN_PD_LEN+n_] = (v);   \
+        ::BARNEY_NS::rtc::g_pathLen[g_] = n_+1; } }
+#else
+# define BN_PATH(v)
+#endif
 #ifndef BARNEY_GENERIC_TRAVERSE_V2
 # define BARNEY_GENERIC_TRAVERSE_V2 1
 #endif
@@ -91,7 +121,12 @@ namespace BARNEY_NS {
 #ifndef BARNEY_WIDE_HOOK_ALL
 # define BARNEY_WIDE_HOOK_ALL 1
 #endif
-#if BARNEY_WIDE_HOOK_ALL
+#if BARNEY_WIDE_QUANT
+/* quantized nodes are decoded only by the triangles-only walk (m3/m9/
+   m13); the generic walk (wideForEachPrim) reads full-precision nodes,
+   so the generic kernels keep cuBQL's binary BLAS */
+# define BARNEY_WIDE_HOOK_MODE(m) false
+#elif BARNEY_WIDE_HOOK_ALL
 # define BARNEY_WIDE_HOOK_MODE(m) ((m) == 1 || (m) == 5 || (m) == 12)
 #else
 # define BARNEY_WIDE_HOOK_MODE(m) ((m) == 5)
@@ -197,6 +232,98 @@ namespace BARNEY_NS {
           & (t > t0) & (t < t1);
       }
 
+      /*! prefetch of pushed children (BARNEY_WIDE_PREFETCH: 1 = into L2,
+          2 = into L1; BARNEY_WIDE_PREFETCH_SECTORS 32-byte sectors of an
+          inner node, the first triangle of a leaf) */
+#ifndef BARNEY_WIDE_PREFETCH
+# define BARNEY_WIDE_PREFETCH 0
+#endif
+#ifndef BARNEY_WIDE_PREFETCH_SECTORS
+# define BARNEY_WIDE_PREFETCH_SECTORS 1
+#endif
+/* 1: prefetch only the nearest pushed child (the next pop) */
+#ifndef BARNEY_WIDE_PREFETCH_NEAREST_ONLY
+# define BARNEY_WIDE_PREFETCH_NEAREST_ONLY 0
+#endif
+/* 1: when the two nearest hit children are both leaves, test both at
+   once (their first two triangles' loads issued together) instead of
+   pushing the second */
+#ifndef BARNEY_WIDE_LEAF_PAIR
+# define BARNEY_WIDE_LEAF_PAIR 0
+#endif
+/* leaf triangles loaded in batches of this many (1 = one at a time) */
+#ifndef BARNEY_WIDE_LEAF_BATCH
+# define BARNEY_WIDE_LEAF_BATCH 2
+#endif
+/* where to prefetch (modes 1/2): at push time the nearest pushed child
+   (or all, see NEAREST_ONLY); at pop time the entry left on top of the
+   stack (the likely next pop after the popped node's subtree) */
+#ifndef BARNEY_WIDE_PF_PUSH
+# define BARNEY_WIDE_PF_PUSH 1
+#endif
+#ifndef BARNEY_WIDE_PF_POP
+# define BARNEY_WIDE_PF_POP 0
+#endif
+/* diagnostic: attribute the node-load wait to the path that chose the
+   node (descend / pop / BLAS root) by loading the next node at the end
+   of each path and consuming it there (sink registers) */
+#ifndef BARNEY_WIDE_STALLTAG
+# define BARNEY_WIDE_STALLTAG 0
+#endif
+#if BARNEY_WIDE_STALLTAG
+      static __device__ unsigned int g_stallTagSink;
+#endif
+#if BARNEY_WIDE_PREFETCH
+      __device__ __forceinline__ void prefetchAddr(const void *p)
+      {
+# if BARNEY_WIDE_PREFETCH == 2
+        asm volatile("prefetch.global.L1 [%0];" :: "l"(p));
+# else
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+# endif
+      }
+      __device__ __forceinline__
+      void prefetchRef(const WideNode *nodes, const float4 *triV, uint32_t ref)
+      {
+        if (ref & WideNode4::LEAF) {
+          const float4 *tp = triV + 3*(ref & ((1u << WideNode4::OFS_BITS)-1));
+          prefetchAddr(tp); prefetchAddr(tp+2);
+        } else {
+          const char *np = (const char *)(nodes + ref);
+#pragma unroll
+          for (int s = 0; s < BARNEY_WIDE_PREFETCH_SECTORS; s++)
+            prefetchAddr(np + 32*s);
+        }
+      }
+#endif
+
+      /*! BARNEY_WIDE_SPEC: speculative shared-memory prefetch. After the
+          pushes at an inner node, the nearest pushed sibling (rf[1], the
+          next pop when the child we descend into is a leaf or a miss) is
+          copied with __pipeline_memcpy_async (cuda_pipeline.h) into this
+          thread's slot in shared memory (7 16-byte chunks, [chunk][thread],
+          swizzle undone; or a leaf's first two triangles). A pop of that
+          ref reads the slot instead of global memory. */
+#ifndef BARNEY_WIDE_SPEC
+# define BARNEY_WIDE_SPEC 0
+#endif
+#if BARNEY_WIDE_SPEC
+#ifndef BARNEY_WIDE_SPEC_NOREAD
+# define BARNEY_WIDE_SPEC_NOREAD 0
+#endif
+      // CUDA pipeline primitives (cuda_pipeline.h): __pipeline_memcpy_async
+      // of 16 bytes = cp.async, __pipeline_commit = commit_group,
+      // __pipeline_wait_prior(N) = wait_group N
+      struct SpecPipe {};
+      __device__ __forceinline__ void specCp16(SpecPipe &, void *dst, const void *src)
+      {
+#if BARNEY_WIDE_SPEC_SYNC
+        *(uint4 *)dst = __ldg((const uint4 *)src); return;
+#endif
+        __pipeline_memcpy_async(dst,src,16);
+      }
+#endif
+
       /*! traversal stack entry: x = node index (or leaf ref), y = entry
           distance (float bits). One 8-byte shared-memory access per
           push/pop; a thread's entries are BLOCK apart (no bank conflicts) */
@@ -239,7 +366,10 @@ namespace BARNEY_NS {
           an all-+inf box, see k_collapseLevel). One loop body on purpose:
           factoring the step into a function made ptxas spill the node
           pointer again (local loads 8M -> 33M sectors, +2.5% frame). */
-      template<bool CUT, typename F>
+      /*! BATCH: batched leaf loads (BARNEY_WIDE_LEAF_BATCH); only the
+          wide-only kernel (m3) uses them: in m7 (binary + wide paths) and
+          m13 (per-hit filter) the extra registers cost more than they save */
+      template<bool CUT, typename F, bool BATCH = true>
       __device__ __forceinline__
       bool traverseWide4(const CutTest &cut, const F &accept,
                          const WideNode *nodes, const float4 *triV,
@@ -253,9 +383,61 @@ namespace BARNEY_NS {
         const float INF = __int_as_float(0x7f800000);
         int sp = spBase;
         uint32_t ref = 0;
+        BN_PATH(0xffffffffu);
+        BN_PATH((uint32_t)(((uintptr_t)nodes >> 7) & 0x0fffffffu));
+#if BARNEY_WIDE_LEAF_PAIR
+        uint32_t ref2 = 0;              // second leaf of a pair (0 = none)
+        float    dist2 = 0.f;
+#endif
+#if BARNEY_WIDE_STALLTAG
+        auto fold = [](const WideChildren &w) -> uint32_t {
+          return __float_as_uint(w.lx.x) ^ __float_as_uint(w.ly.x) ^ __float_as_uint(w.lz.x)
+            ^ __float_as_uint(w.hx.x) ^ __float_as_uint(w.hy.x) ^ __float_as_uint(w.hz.x) ^ w.rr.x;
+        };
+        uint32_t sinkD = 0, sinkP = 0, sinkR = 0;
+        WideChildren wcN = loadWide(nodes,0);
+        sinkR = fold(wcN) * 3u;           // root: wait here
+# define BN_SINK_OUT() \
+        if ((sinkD ^ sinkP ^ sinkR) == 0x9e3779b9u) g_stallTagSink = sinkD + sinkP + sinkR
+#else
+# define BN_SINK_OUT()
+#endif
+#if BARNEY_WIDE_SPEC
+        // two slots used alternately: a slot's previous copy is the
+        // older of the (at most) two pending groups
+        __shared__ uint4 s_pf[2][7][BLOCK];
+        SpecPipe pipe;
+        uint4 *const pf0 = &s_pf[0][0][threadIdx.x];
+        uint4 *pf = pf0;                // slot read by the current item
+        uint32_t pfRef0 = 0xffffffffu, pfRef1 = 0xffffffffu;
+        int  pfNext = 0;                // slot the next copy goes to
+        bool pfHit = false;             // 'ref' was popped from a slot
+        auto specIssue = [&](uint32_t r) {
+          uint4 *const pf = pf0 + pfNext*7*BLOCK;
+          __pipeline_wait_prior(1);     // this slot's previous copy
+          if (!(r & WideNode4::LEAF)) {
+            const uintptr_t base = (uintptr_t)(nodes + r);
+            const uint32_t  sw   = (r & 7u) << 4;
+#pragma unroll
+            for (int c = 0; c < 7; c++)
+              specCp16(pipe,pf + c*BLOCK,(const void *)(base | (sw ^ (c << 4))));
+          } else {
+            const uint32_t cnt = (r & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
+            const uint4 *src = (const uint4 *)(triV + 3*(r & ((1u << WideNode4::OFS_BITS)-1)));
+            specCp16(pipe,pf+0*BLOCK,src+0); specCp16(pipe,pf+1*BLOCK,src+1); specCp16(pipe,pf+2*BLOCK,src+2);
+            if (cnt > 1) {
+              specCp16(pipe,pf+3*BLOCK,src+3); specCp16(pipe,pf+4*BLOCK,src+4); specCp16(pipe,pf+5*BLOCK,src+5);
+            }
+          }
+          __pipeline_commit();
+          if (pfNext) pfRef1 = r; else pfRef0 = r;
+          pfNext ^= 1;
+        };
+#endif
         while (true) {
           if (!(ref & WideNode4::LEAF)) {
             BN_TRAV_STAT(1);
+            BN_PATH(ref);
             float dd[4];
             #if BARNEY_WIDE_QUANT
             // quantized node: t = q * (2^e * rcp) + (origin - o) * rcp
@@ -277,7 +459,28 @@ namespace BARNEY_NS {
               const float y0 = fmaf(B(Q0.y),rs.y,bs.y), y1 = fmaf(B(Q1.x),rs.y,bs.y);
               const float z0 = fmaf(B(Q0.z),rs.z,bs.z), z1 = fmaf(B(Q1.y),rs.z,bs.z);
 #else
+#if BARNEY_WIDE_SPEC
+            WideChildren wc;
+            if (pfHit) {
+              wc.lx = *(const float4 *)(pf+0*BLOCK); wc.ly = *(const float4 *)(pf+1*BLOCK);
+              wc.lz = *(const float4 *)(pf+2*BLOCK); wc.hx = *(const float4 *)(pf+3*BLOCK);
+              wc.hy = *(const float4 *)(pf+4*BLOCK); wc.hz = *(const float4 *)(pf+5*BLOCK);
+              wc.rr = pf[6*BLOCK];
+#if BARNEY_WIDE_SPEC_DEBUG
+              {
+                const WideChildren g = loadWide(nodes,ref);
+                const uint32_t *a = (const uint32_t *)&wc, *b = (const uint32_t *)&g;
+                for (int w = 0; w < 28; w++) if (a[w] != b[w]) {
+                  printf("SPECDBG node ref %u word %d %x/%x\n",ref,w,a[w],b[w]); __trap(); }
+              }
+#endif
+            } else
+              wc = loadWide(nodes,ref);
+#elif BARNEY_WIDE_STALLTAG
+            const WideChildren wc = wcN;
+#else
             const WideChildren wc = loadWide(nodes,ref);
+#endif
             const float4 lx = wc.lx, ly = wc.ly, lz = wc.lz;
             const float4 hx = wc.hx, hy = wc.hy, hz = wc.hz;
             const uint4  rr = wc.rr;
@@ -311,6 +514,22 @@ namespace BARNEY_NS {
               // are a prefix of dd[1..3]: entry k goes to sp+np-k, no
               // branches unless the shared part of the stack could overflow
               const bool v1 = dd[1] != INF, v2 = dd[2] != INF, v3 = dd[3] != INF;
+#if BARNEY_WIDE_LEAF_PAIR
+              if (v1 && (rf[0] & rf[1] & WideNode4::LEAF)) {
+                // both nearest hits are leaves: push only rf[3], rf[2]
+#pragma unroll
+                for (int k = 3; k >= 2; k--) {
+                  if (dd[k] == INF) continue;
+                  const StackEntry ent = make_uint2(rf[k],__float_as_uint(dd[k]));
+                  if (sp < SMEM_DEPTH) s_my[sp*BLOCK] = ent;
+                  else if (sp < SMEM_DEPTH+LOCAL_DEPTH) l_ent[sp-SMEM_DEPTH] = ent;
+                  else continue;
+                  ++sp;
+                }
+                ref = rf[0]; ref2 = rf[1]; dist2 = dd[1];
+                continue;
+              }
+#endif
               const int np = (int)v1 + (int)v2 + (int)v3;
               if (sp + 3 <= SMEM_DEPTH) {
                 StackEntry *top = s_my + (sp + np) * BLOCK;
@@ -318,6 +537,14 @@ namespace BARNEY_NS {
                 if (v2) top[-2*BLOCK] = make_uint2(rf[2],__float_as_uint(dd[2]));
                 if (v3) top[-3*BLOCK] = make_uint2(rf[3],__float_as_uint(dd[3]));
                 sp += np;
+#if BARNEY_WIDE_PREFETCH && BARNEY_WIDE_PF_PUSH
+                // warm the caches for the children we will pop later
+                if (v1) prefetchRef(nodes,triV,rf[1]);
+# if !BARNEY_WIDE_PREFETCH_NEAREST_ONLY
+                if (v2) prefetchRef(nodes,triV,rf[2]);
+                if (v3) prefetchRef(nodes,triV,rf[3]);
+# endif
+#endif
               } else {
 #pragma unroll
                 for (int k = 3; k >= 1; k--) {
@@ -329,17 +556,115 @@ namespace BARNEY_NS {
                   ++sp;
                 }
               }
+#if BARNEY_WIDE_SPEC
+              if (v1) specIssue(rf[1]);
+              pfHit = false;
+#endif
               ref = rf[0];
+#if BARNEY_WIDE_STALLTAG
+              if (!(ref & WideNode4::LEAF)) { wcN = loadWide(nodes,ref); sinkD ^= fold(wcN); }
+#endif
               continue;
             }
           } else {
             BN_TRAV_STAT(2);
+            BN_PATH(ref);
+#if BARNEY_WIDE_LEAF_PAIR
+            if (ref2) {
+              const uint32_t M = (1u << WideNode4::OFS_BITS)-1;
+              const uint32_t oA = ref & M,  nA = (ref  & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
+              const uint32_t oB = ref2 & M, nB = (ref2 & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
+              ref2 = 0;
+              const float4 *pA = triV + 3*oA, *pB = triV + 3*oB;
+              const float4 *qA = pA + 3*min(1u,nA-1), *qB = pB + 3*min(1u,nB-1);
+              // first two triangles of both leaves: twelve loads in flight
+              const float4 a0 = __ldg(pA+0), a1 = __ldg(pA+1), a2 = __ldg(pA+2);
+              const float4 b0 = __ldg(qA+0), b1 = __ldg(qA+1), b2 = __ldg(qA+2);
+              const float4 c0 = __ldg(pB+0), c1 = __ldg(pB+1), c2 = __ldg(pB+2);
+              const float4 e0 = __ldg(qB+0), e1 = __ldg(qB+1), e2 = __ldg(qB+2);
+              auto test = [&](const float4 &A, const float4 &B, const float4 &C, uint32_t prim) {
+                BN_TRAV_STAT(3);
+                float t, u, v;
+                bool hit = intersectMTfast(A,B,C,o,d,t0,tmax,t,u,v);
+                if constexpr (CUT) hit = hit && !cut.rejects(t);
+                if (hit && !accept(instID,prim,t,u,v)) hit = false;
+                if (hit) { tmax = t; bestPrim = (int)prim; bary = vec2f(u,v); }
+              };
+              test(a0,a1,a2,oA);
+              if (nA > 1) test(b0,b1,b2,oA+1);
+              for (uint32_t i = 2; i < nA; i++)
+                test(__ldg(pA+3*i),__ldg(pA+3*i+1),__ldg(pA+3*i+2),oA+i);
+              if (dist2 <= tmax) {
+                test(c0,c1,c2,oB);
+                if (nB > 1) test(e0,e1,e2,oB+1);
+                for (uint32_t i = 2; i < nB; i++)
+                  test(__ldg(pB+3*i),__ldg(pB+3*i+1),__ldg(pB+3*i+2),oB+i);
+              }
+              if (terminateOnHit && bestPrim >= 0) { BN_SINK_OUT(); return true; }
+              goto popNext;
+            }
+#endif
             const uint32_t ofs = ref & ((1u << WideNode4::OFS_BITS)-1);
             const uint32_t cnt = (ref & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
             const float4 *tp = triV + 3*ofs;
+#if BARNEY_WIDE_LEAF_BATCH > 1
+            // all loads of a batch of triangles first (indices clamped to
+            // the leaf's last triangle), then the tests in order: the
+            // second triangle no longer waits for the first one's data
+            // (only without a per-hit filter: m13's filter is register-heavy
+            // and the batch made the alpha scene 6% slower)
+            if constexpr (BATCH && std::is_same<F,NoFilter>::value)
+            for (uint32_t i = 0; i < cnt; i += BARNEY_WIDE_LEAF_BATCH) {
+              float4 TA[BARNEY_WIDE_LEAF_BATCH], TB[BARNEY_WIDE_LEAF_BATCH],
+                     TC[BARNEY_WIDE_LEAF_BATCH];
+#pragma unroll
+              for (int j = 0; j < BARNEY_WIDE_LEAF_BATCH; j++) {
+                const float4 *q = tp + 3*min(i+j,cnt-1);
+                TA[j] = __ldg(q+0); TB[j] = __ldg(q+1); TC[j] = __ldg(q+2);
+              }
+#pragma unroll
+              for (int j = 0; j < BARNEY_WIDE_LEAF_BATCH; j++) {
+                if (i+j >= cnt) break;
+                BN_TRAV_STAT(3);
+                float t, u, v;
+                bool hit = intersectMTfast(TA[j],TB[j],TC[j],o,d,t0,tmax,t,u,v);
+                if constexpr (CUT) hit = hit && !cut.rejects(t);
+                if (hit && !accept(instID,ofs+i+j,t,u,v)) hit = false;
+                if (hit) {
+                  tmax = t;
+                  bestPrim = (int)(ofs+i+j);
+                  bary = vec2f(u,v);
+                }
+              }
+            }
+            if constexpr (!(BATCH && std::is_same<F,NoFilter>::value))
+#endif
             for (uint32_t i = 0; i < cnt; i++, tp += 3) {
               BN_TRAV_STAT(3);
+#if BARNEY_WIDE_SPEC
+              float4 A, B, C;
+              if (pfHit && i < 2) {
+                A = *(const float4 *)(pf+(3*i+0)*BLOCK);
+                B = *(const float4 *)(pf+(3*i+1)*BLOCK);
+                C = *(const float4 *)(pf+(3*i+2)*BLOCK);
+#if BARNEY_WIDE_SPEC_DEBUG
+                {
+                  const float4 GA = __ldg(tp), GB = __ldg(tp+1), GC = __ldg(tp+2);
+                  bool bad = false;
+                  for (int w = 0; w < 4; w++)
+                    bad |= ((const uint32_t*)&A)[w] != ((const uint32_t*)&GA)[w]
+                         || ((const uint32_t*)&B)[w] != ((const uint32_t*)&GB)[w]
+                         || ((const uint32_t*)&C)[w] != ((const uint32_t*)&GC)[w];
+                  if (bad) {
+                    printf("SPECDBG leaf ref %x i %u\n",ref,i); __trap(); }
+                }
+#endif
+              } else {
+                A = __ldg(tp+0); B = __ldg(tp+1); C = __ldg(tp+2);
+              }
+#else
               const float4 A = __ldg(tp+0), B = __ldg(tp+1), C = __ldg(tp+2);
+#endif
               float t, u, v;
               bool hit = intersectMTfast(A,B,C,o,d,t0,tmax,t,u,v);
               if constexpr (CUT) hit = hit && !cut.rejects(t);
@@ -351,16 +676,42 @@ namespace BARNEY_NS {
                 bary = vec2f(u,v);
               }
             }
-            if (terminateOnHit && bestPrim >= 0) return true;
+            if (terminateOnHit && bestPrim >= 0) { BN_SINK_OUT(); return true; }
           }
           // pop the nearest pending entry still in front of tmax
+#if BARNEY_WIDE_LEAF_PAIR
+        popNext:
+#endif
           while (true) {
-            if (sp == spBase) return false;
+            if (sp == spBase) { BN_SINK_OUT(); return false; }
             --sp;
             const StackEntry ent
               = (sp < SMEM_DEPTH) ? s_my[sp*BLOCK] : l_ent[sp-SMEM_DEPTH];
             if (__uint_as_float(ent.y) <= tmax) { ref = ent.x; break; }
           }
+#if BARNEY_WIDE_PREFETCH && BARNEY_WIDE_PF_POP
+          // the entry now on top is the likely next pop: warm it while
+          // the popped node's subtree is walked
+          if (sp > spBase && sp-1 < SMEM_DEPTH)
+            prefetchRef(nodes,triV,s_my[(sp-1)*BLOCK].x);
+#endif
+#if BARNEY_WIDE_STALLTAG
+          if (!(ref & WideNode4::LEAF)) { wcN = loadWide(nodes,ref); sinkP += fold(wcN); }
+#endif
+#if BARNEY_WIDE_SPEC
+          {
+            const bool h0 = ref == pfRef0, h1 = ref == pfRef1;
+            pfHit = (h0 | h1) && !BARNEY_WIDE_SPEC_NOREAD;
+            if (pfHit) {
+              const int j = h1 ? 1 : 0;
+              // the newest group is the slot written last (pfNext^1)
+              if (j == (pfNext ^ 1)) __pipeline_wait_prior(0);
+              else __pipeline_wait_prior(1);
+              pf = pf0 + j*7*BLOCK;
+              if (j) pfRef1 = 0xffffffffu; else pfRef0 = 0xffffffffu;
+            }
+          }
+#endif
         }
       }
     }
@@ -390,7 +741,8 @@ namespace BARNEY_NS {
         while (true) {
           bool popNext = false;
           if (!(ref & WideNode4::LEAF)) {
-            const WideChildren wc = loadWide(nodes,ref);
+            // (never reached with BARNEY_WIDE_QUANT: BARNEY_WIDE_HOOK_MODE)
+            const WideChildren wc = loadWide((const WideNode4 *)nodes,ref);
             const float4 lx = wc.lx, ly = wc.ly, lz = wc.lz;
             const float4 hx = wc.hx, hy = wc.hy, hz = wc.hz;
             const uint4  rr = wc.rr;
@@ -532,7 +884,7 @@ namespace BARNEY_NS {
               // whole BLAS as a 4-wide BVH, then back to the TLAS
               const float tBefore = tmax;
               const bool done
-                = traverseWide4<CUT>(cut,filter,(const WideNode *)inst->group.wide4,
+                = traverseWide4<CUT,F,WIDE_ONLY>(cut,filter,(const WideNode *)inst->group.wide4,
                                      inst->group.triV,o,d,t0,tmax,
                                      bestPrim,instID,
                                      h.triangleBarycentrics,terminateOnHit,
@@ -662,6 +1014,9 @@ namespace BARNEY_NS {
       }
       hitRecords[rayIdx] = h;
     }
+
+#include "rtcore/cuda/AsyncTri.h"
+#include "rtcore/cuda/TreeletTrace.h"
 
 #else
     __device__ __forceinline__
@@ -1165,11 +1520,24 @@ namespace BARNEY_NS {
 
 /* one kernel per trace mode; the mode is a literal so the inlined
    traceRay() folds the other modes' paths (and their calls) away */
+/* BARNEY_TRI_SMEM_SPILL: ptxas spills the triangles-only kernels'
+   registers to shared memory instead of local memory (CUDA 13
+   .pragma "enable_smem_spilling"), for register caps below 64 */
+#ifndef BARNEY_TRI_SMEM_SPILL
+# define BARNEY_TRI_SMEM_SPILL 0
+#endif
+#if BARNEY_TRI_SMEM_SPILL
+# define RTC_TRI_SPILL_PRAGMA(M)                                \
+  if constexpr (M == 3) asm volatile(".pragma \"enable_smem_spilling\";");
+#else
+# define RTC_TRI_SPILL_PRAGMA(M)
+#endif
 #if RTC_DEVICE_CODE
 # define RTC_CUDA_TRACEKERNEL_M(name,Class,M,BOUNDS)            \
   __global__ BOUNDS                                             \
   void rtc_cuda_run_##name##_m##M(rtc::TraceInterface ti)       \
   {                                                             \
+    RTC_TRI_SPILL_PRAGMA(M)                                     \
     ti.traceMode = M;                                           \
     Class::run(ti);                                             \
   }
@@ -1205,7 +1573,46 @@ namespace BARNEY_NS {
   __global__ RTC_CUDA_RESOLVE_BOUNDS_TRI                        \
   void rtc_cuda_run_##name##_m8(rtc::TraceInterface ti);
 #endif
+/* latency-hiding triangles-only traversal (AsyncTri.h): K rays per
+   thread, node fetches by cp.async into shared memory. Compiled with
+   -DBARNEY_TRI_ASYNC_KERNELS=1, selected per launch by BARNEY_TRI_ASYNC=K
+   (2 or 3; unset/0 = the m3 kernel). Slower than m3 on GB200 (round 13,
+   tcrt/sol/RESULTS.md): the buffers shrink L1, which holds the hot nodes */
+#ifndef BARNEY_TRI_ASYNC_KERNELS
+# define BARNEY_TRI_ASYNC_KERNELS 0
+#endif
+#if RTC_DEVICE_CODE && !BARNEY_TRI_ASYNC_KERNELS
+# define RTC_CUDA_TRIASYNC_KERNEL(name,Class,K)                 \
+  __global__ void rtc_cuda_run_##name##_m3a##K(rtc::TraceInterface ti) {}
+#elif RTC_DEVICE_CODE
+# define RTC_CUDA_TRIASYNC_KERNEL(name,Class,K)                 \
+  __global__ __launch_bounds__(rtc::tri::async::ABLOCK,BARNEY_TRI_ASYNC_MINB) \
+  void rtc_cuda_run_##name##_m3a##K(rtc::TraceInterface ti)     \
+  {                                                             \
+    ti.traceMode = 3;                                           \
+    rtc::tri::async::kernel<Class,K>(ti);                       \
+  }
+#else
+# define RTC_CUDA_TRIASYNC_KERNEL(name,Class,K)                 \
+  __global__ __launch_bounds__(rtc::tri::async::ABLOCK,BARNEY_TRI_ASYNC_MINB) \
+  void rtc_cuda_run_##name##_m3a##K(rtc::TraceInterface ti);
+#endif
+#ifndef BARNEY_TRI_ASYNC_MINB
+# define BARNEY_TRI_ASYNC_MINB 0
+#endif
+namespace BARNEY_NS { namespace rtc { namespace tri {
+  /*! host: BARNEY_TRI_ASYNC=K selects the async m3 kernel (0 = off) */
+  inline int asyncK()
+  {
+    static int k = -1;
+    if (k < 0) { const char *e = getenv("BARNEY_TRI_ASYNC"); k = e ? atoi(e) : 0; }
+    return k;
+  }
+} } }
 #define RTC_CUDA_TRACEKERNEL(name,Class)                        \
+  RTC_CUDA_TRIASYNC_KERNEL(name,Class,1)                        \
+  RTC_CUDA_TRIASYNC_KERNEL(name,Class,2)                        \
+  RTC_CUDA_TRIASYNC_KERNEL(name,Class,3)                        \
   RTC_CUDA_TCKERNEL(name,Class)                                 \
   RTC_CUDA_TRACEKERNEL_M(name,Class,0,)                         \
   RTC_CUDA_TRACEKERNEL_M(name,Class,1,RTC_CUDA_TRAVERSE_BOUNDS_USER) \
@@ -1258,6 +1665,43 @@ namespace BARNEY_NS {
 #else
 # define BN_TRAV_STATS_REPORT(device)
 #endif
+#if BARNEY_TRAV_PATHDUMP
+# define BN_PATH_PREPARE()                                              \
+  {                                                                     \
+    static uint32_t *pdBuf = 0;                                         \
+    if (!pdBuf) {                                                       \
+      cudaMalloc((void**)&pdBuf,(size_t)rtc::BN_PD_RAYS*rtc::BN_PD_LEN*4); \
+      cudaMemcpyToSymbol(::BARNEY_NS::rtc::g_pathBuf,&pdBuf,sizeof(pdBuf)); \
+    }                                                                   \
+  }
+# define BN_PATH_REPORT(device)                                         \
+  {                                                                     \
+    cudaStreamSynchronize(device->stream);                              \
+    static int pdIdx = 0;                                               \
+    const char *pd = getenv("BN_PATH_DUMP");                            \
+    const int pdFirst = getenv("BN_PATH_DUMP_FIRST")                    \
+      ? atoi(getenv("BN_PATH_DUMP_FIRST")) : 0;                         \
+    if (pd && pdIdx >= pdFirst && pdIdx < pdFirst+3) {                  \
+      std::vector<uint32_t> len(rtc::BN_PD_RAYS);                       \
+      std::vector<uint32_t> buf((size_t)rtc::BN_PD_RAYS*rtc::BN_PD_LEN); \
+      cudaMemcpyFromSymbol(len.data(),::BARNEY_NS::rtc::g_pathLen,len.size()*4); \
+      uint32_t *db = 0;                                                 \
+      cudaMemcpyFromSymbol(&db,::BARNEY_NS::rtc::g_pathBuf,sizeof(db)); \
+      cudaMemcpy(buf.data(),db,buf.size()*4,cudaMemcpyDeviceToHost);    \
+      char fn[1024]; snprintf(fn,sizeof(fn),"%s_%03d.bin",pd,pdIdx);    \
+      FILE *f = fopen(fn,"wb");                                         \
+      if (f) { uint32_t hd[2] = {rtc::BN_PD_RAYS,rtc::BN_PD_LEN};       \
+               fwrite(hd,4,2,f); fwrite(len.data(),4,len.size(),f);     \
+               fwrite(buf.data(),4,buf.size(),f); fclose(f); }          \
+    }                                                                   \
+    pdIdx++;                                                            \
+    void *lp = 0; cudaGetSymbolAddress(&lp,::BARNEY_NS::rtc::g_pathLen); \
+    cudaMemset(lp,0,sizeof(uint32_t)*rtc::BN_PD_RAYS);                  \
+  }
+#else
+# define BN_PATH_PREPARE()
+# define BN_PATH_REPORT(device)
+#endif
 #define RTC_CUDA_TRACE_LAUNCH(name,Class,nb,bs,device,ti,h_lpData)     \
   {                                                                     \
     const dim3 _nb{(unsigned)nb.x,(unsigned)nb.y,1u};                   \
@@ -1271,11 +1715,28 @@ namespace BARNEY_NS {
         rtc_cuda_run_##name##_m6                                        \
           <<<(unsigned)(n/(32*rtc::tc::WARPS)),32*rtc::tc::WARPS,       \
           0,device->stream>>>(ti);                                      \
+      else if (_split == 3 && rtc::tri::treelet::enabled()) {           \
+        rtc::tri::treelet::launch<Class>(device,n,ti);                  \
+      }                                                                 \
       else if (_split == 3) {                                           \
+        BN_PATH_PREPARE();                                              \
+        const int _k = rtc::tri::asyncK();                              \
+        const int _ab = BARNEY_TRI_ASYNC_BLOCK;                         \
+        if (_k == 1)                                                    \
+          rtc_cuda_run_##name##_m3a1                                    \
+            <<<(unsigned)((n+_ab-1)/_ab),_ab,0,device->stream>>>(ti);   \
+        else if (_k == 2)                                               \
+          rtc_cuda_run_##name##_m3a2                                    \
+            <<<(unsigned)((n+2*_ab-1)/(2*_ab)),_ab,0,device->stream>>>(ti); \
+        else if (_k == 3)                                               \
+          rtc_cuda_run_##name##_m3a3                                    \
+            <<<(unsigned)((n+3*_ab-1)/(3*_ab)),_ab,0,device->stream>>>(ti); \
+        else                                                            \
         rtc_cuda_run_##name##_m3                                        \
           <<<(unsigned)(n/rtc::tri::BLOCK),rtc::tri::BLOCK,             \
           0,device->stream>>>(ti);                                      \
         BN_TRAV_STATS_REPORT(device);                                   \
+        BN_PATH_REPORT(device);                                         \
       }                                                                 \
       else if (_split == 7)                                             \
         rtc_cuda_run_##name##_m7                                        \

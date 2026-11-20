@@ -32,9 +32,32 @@ endfunction()
 
 function(rtc_build_device_sources libname)
   set(DEVICE_PROGRAM_SOURCES ${ARGN})
+  # BARNEY_TRACE_WHOLE_PROGRAM: the trace kernels (traceRays.dev.cu) in
+  # their own object library without relocatable device code, so ptxas
+  # may spill registers to shared memory (BARNEY_TRI_SMEM_SPILL)
+  set(_wp_src "")
+  if (BARNEY_TRACE_WHOLE_PROGRAM)
+    foreach(src ${DEVICE_PROGRAM_SOURCES})
+      if (src MATCHES "traceRays.dev.cu")
+        set(_wp_src ${src})
+      endif()
+    endforeach()
+    list(REMOVE_ITEM DEVICE_PROGRAM_SOURCES ${_wp_src})
+  endif()
   add_library(${libname} OBJECT
     ${DEVICE_PROGRAM_SOURCES}
   )
+  if (_wp_src)
+    add_library(${libname}_wp OBJECT ${_wp_src})
+    target_compile_definitions(${libname}_wp PRIVATE -DBARNEY_DEVICE_PROGRAM=1)
+    target_link_libraries(${libname}_wp
+      barney_rtc_${backend}
+      barney_rtc_cudaCommon_${backend}
+      barney_config_${backend}
+      )
+    rtc_library_properties(${libname}_wp)
+    set_target_properties(${libname}_wp PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+  endif()
   target_compile_definitions(${libname} PRIVATE
     -DBARNEY_DEVICE_PROGRAM=1)
   target_link_libraries(${libname}

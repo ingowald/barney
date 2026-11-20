@@ -19,6 +19,10 @@
 #include "cuBQL/builder/cuda.h"
 #include <cub/cub.cuh>
 #include <cuda_fp16.h>
+#if BARNEY_TRI_ASYNC_TMA
+# include <cuda.h>
+# include <cudaTypedefs.h>
+#endif
 #include <vector>
 
 namespace BARNEY_NS {
@@ -691,8 +695,129 @@ namespace BARNEY_NS {
 
     /*! collapse the (device) binary BLAS into a 4-wide BVH on the GPU,
         level by level; null if a leaf does not fit the ref encoding */
+    std::vector<TreeletSub> &treeletSubs() { static std::vector<TreeletSub> v; return v; }
+    bool &treeletSubsDirty() { static bool d = false; return d; }
+
+#if BARNEY_TRI_TREELET
+# ifndef BARNEY_TRI_TREELET_T
+#  define BARNEY_TRI_TREELET_T 256
+# endif
+    /*! treelet layout of a wide BVH (in place): the top region (nodes whose
+        subtree has more than T nodes, original order) first, then every
+        bottom subtree (maximal subtree of at most T nodes) as one
+        contiguous block (BFS order inside); child refs rewritten, the
+        bank swizzle recomputed for the new indices. Registers the
+        subtrees globally and returns the root -> subtree id table */
+    static void treeletRelayout(Device *device, void *wide, uint32_t numWide,
+                                uint32_t *&dSubOf, uint32_t &topCount)
+    {
+      const uint32_t T = BARNEY_TRI_TREELET_T;
+      std::vector<WideNode4> h(numWide);
+      BARNEY_CUDA_CALL(Memcpy(h.data(),wide,(size_t)numWide*sizeof(WideNode4),
+                              cudaMemcpyDefault));
+      auto chunk = [&](std::vector<WideNode4> &v, uint32_t i, uint32_t c) -> uint4 &
+      { return ((uint4 *)&v[i])[wideSlot16(c,i)]; };
+      auto inner = [](uint32_t r)
+      { return !(r & WideNode4::LEAF) && r != WideNode4::EMPTY; };
+      std::vector<uint32_t> parent(numWide,~0u), size(numWide,1);
+      for (uint32_t i = 0; i < numWide; i++) {
+        const uint4 r = chunk(h,i,6);
+        for (uint32_t c : {r.x,r.y,r.z,r.w})
+          if (inner(c)) {
+            if (c <= i || c >= numWide) {
+              fprintf(stderr,"#barney: treelet relayout: unexpected child order\n");
+              dSubOf = 0; topCount = 0; return;
+            }
+            parent[c] = i;
+          }
+      }
+      for (uint32_t i = numWide; i-- > 0; )
+        if (parent[i] != ~0u) size[parent[i]] += size[i];
+      std::vector<uint32_t> order; order.reserve(numWide);
+      for (uint32_t i = 0; i < numWide; i++) if (size[i] > T) order.push_back(i);
+      topCount = (uint32_t)order.size();
+      std::vector<uint32_t> roots;
+      for (uint32_t i = 0; i < numWide; i++)
+        if (size[i] <= T && (parent[i] == ~0u || size[parent[i]] > T)) roots.push_back(i);
+      auto &subs = treeletSubs();
+      const uint32_t sidBase = (uint32_t)subs.size();
+      std::vector<uint32_t> rootPos(roots.size());
+      for (size_t k = 0; k < roots.size(); k++) {
+        rootPos[k] = (uint32_t)order.size();
+        size_t head = order.size();
+        order.push_back(roots[k]);
+        while (head < order.size()) {
+          const uint4 r = chunk(h,order[head++],6);
+          for (uint32_t c : {r.x,r.y,r.z,r.w}) if (inner(c)) order.push_back(c);
+        }
+        subs.push_back({wide,rootPos[k],(uint32_t)(order.size()-rootPos[k])});
+      }
+      if (order.size() != numWide) {
+        fprintf(stderr,"#barney: treelet relayout: %zu of %u nodes placed\n",order.size(),numWide);
+        subs.resize(sidBase); dSubOf = 0; topCount = 0; return;
+      }
+      std::vector<uint32_t> newIdx(numWide);
+      for (uint32_t p = 0; p < numWide; p++) newIdx[order[p]] = p;
+      std::vector<WideNode4> out(numWide);
+      for (uint32_t p = 0; p < numWide; p++) {
+        const uint32_t o = order[p];
+        for (uint32_t c = 0; c < 8; c++) {
+          uint4 v = chunk(h,o,c);
+          if (c == 6) {
+            uint32_t *r = &v.x;
+            for (int k = 0; k < 4; k++) if (inner(r[k])) r[k] = newIdx[r[k]];
+          }
+          chunk(out,p,c) = v;
+        }
+      }
+      BARNEY_CUDA_CALL(Memcpy(wide,out.data(),(size_t)numWide*sizeof(WideNode4),
+                              cudaMemcpyDefault));
+      std::vector<uint32_t> subOf(numWide,~0u);
+      for (size_t k = 0; k < roots.size(); k++) subOf[rootPos[k]] = sidBase + (uint32_t)k;
+      BARNEY_CUDA_CALL(Malloc((void**)&dSubOf,numWide*sizeof(uint32_t)));
+      BARNEY_CUDA_CALL(Memcpy(dSubOf,subOf.data(),numWide*sizeof(uint32_t),
+                              cudaMemcpyDefault));
+      treeletSubsDirty() = true;
+      printf("#barney: treelet layout: %u wide nodes, %u top, %zu subtrees (T=%u)\n",
+             numWide,topCount,roots.size(),T);
+    }
+#endif
+
+#if BARNEY_TRI_ASYNC_TMA
+    /*! TMA tensor map over a wide BVH: [numWide rows x 32 uint32] (one
+        128-byte node per row), box 32 x 1 for tile::gather4, 128B swizzle;
+        returned in device memory (the kernels read it from the group
+        record) */
+    static void *makeWideTensorMap(void *wide, uint32_t numWide)
+    {
+      static PFN_cuTensorMapEncodeTiled_v12000 encode = 0;
+      if (!encode) {
+        cudaDriverEntryPointQueryResult q;
+        cudaGetDriverEntryPoint("cuTensorMapEncodeTiled",(void**)&encode,
+                                cudaEnableDefault,&q);
+        if (!encode) return 0;
+      }
+      CUtensorMap tm;
+      cuuint64_t gdim[2] = {32, numWide};
+      cuuint64_t gstr[1] = {128};
+      cuuint32_t box[2]  = {32, 1};
+      cuuint32_t es[2]   = {1, 1};
+      if (encode(&tm,CU_TENSOR_MAP_DATA_TYPE_UINT32,2,wide,gdim,gstr,box,es,
+                 CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,
+                 CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
+        fprintf(stderr,"#barney: cuTensorMapEncodeTiled failed\n");
+        return 0;
+      }
+      void *d = 0;
+      BARNEY_CUDA_CALL(Malloc(&d,sizeof(tm)));
+      BARNEY_CUDA_CALL(Memcpy(d,&tm,sizeof(tm),cudaMemcpyHostToDevice));
+      return d;
+    }
+#endif
     void *collapseToWide4(Device *device, const cuBQL::bvh3f::Node *bin,
-                          uint32_t numNodes, const WideCosts *sah = 0)
+                          uint32_t numNodes, const WideCosts *sah = 0,
+                          uint32_t *numWide = 0)
     {
 #if BARNEY_WIDE_QUANT
       sah = 0; // the DP emitter writes plain WideNode4s
@@ -758,6 +883,7 @@ namespace BARNEY_NS {
       BARNEY_CUDA_CALL(Memcpy(&err,d_err,sizeof(int),cudaMemcpyDefault));
       void *wide = 0;
       if (ok && !err) {
+        if (numWide) *numWide = (uint32_t)base;
         BARNEY_CUDA_CALL(Malloc(&wide,(size_t)base*sizeof(WideNode)));
         size_t ofs = 0;
         for (auto &l : levels) {
@@ -767,6 +893,19 @@ namespace BARNEY_NS {
           ofs += l.second;
         }
         device->sync();
+        // treelet model (tcrt/sol/treelet): BN_WIDE_DUMP=prefix writes the
+        // wide tree as prefix_<(address >> 7) & 0x0fffffff>.bin (raw nodes)
+        if (const char *wd = getenv("BN_WIDE_DUMP")) {
+          std::vector<WideNode> h(base);
+          BARNEY_CUDA_CALL(Memcpy(h.data(),wide,(size_t)base*sizeof(WideNode),
+                                  cudaMemcpyDefault));
+          char fn[1024];
+          snprintf(fn,sizeof(fn),"%s_%07x.bin",wd,
+                   (unsigned)(((uintptr_t)wide >> 7) & 0x0fffffffu));
+          if (FILE *f = fopen(fn,"wb")) {
+            fwrite(h.data(),sizeof(WideNode),base,f); fclose(f);
+          }
+        }
       }
       if (dp) BARNEY_CUDA_CALL(Free(dp));
       for (auto &l : levels) BARNEY_CUDA_CALL(Free(l.first));
@@ -783,6 +922,10 @@ namespace BARNEY_NS {
       if (wide4) {
         SetActiveGPU forDuration(device);
         BARNEY_CUDA_CALL_NOTHROW(Free(wide4));
+      }
+      if (wide4Tmap) {
+        SetActiveGPU forDuration(device);
+        BARNEY_CUDA_CALL_NOTHROW(Free(wide4Tmap));
       }
       if (triV) {
         SetActiveGPU forDuration(device);
@@ -1062,9 +1205,20 @@ namespace BARNEY_NS {
 
       // 4-wide BVH over the same leaves (GPU collapse of the binary BLAS)
       if (wide4) { BARNEY_CUDA_CALL(Free(wide4)); wide4 = 0; }
+      if (wide4Tmap) { BARNEY_CUDA_CALL(Free(wide4Tmap)); wide4Tmap = 0; }
+      uint32_t numWide = 0;
       if (device->buildWideBVH && triV && bvh.numNodes > 0)
         wide4 = collapseToWide4(device,bvh.nodes,bvh.numNodes,
-                                device->wideSAH ? &triangleWideCosts : 0);
+                                device->wideSAH ? &triangleWideCosts : 0,
+                                &numWide);
+#if BARNEY_TRI_TREELET
+      if (tlSubOf) { BARNEY_CUDA_CALL(Free(tlSubOf)); tlSubOf = 0; }
+      tlTopCount = 0;
+      if (wide4 && numWide) treeletRelayout(device,wide4,numWide,tlSubOf,tlTopCount);
+#endif
+#if BARNEY_TRI_ASYNC_TMA
+      if (wide4 && numWide) wide4Tmap = makeWideTensorMap(wide4,numWide);
+#endif
     }
     
 
@@ -1270,6 +1424,9 @@ namespace BARNEY_NS {
       record.clusters = clusters;
       record.triV = triV;
       record.wide4 = wide4;
+      record.wide4Tmap = wide4Tmap;
+      record.tlSubOf = tlSubOf;
+      record.tlTopCount = tlTopCount;
       return record;
     }
     
@@ -1284,6 +1441,9 @@ namespace BARNEY_NS {
       record.clusters = {};
       record.triV = 0;
       record.wide4 = wide4;
+      record.wide4Tmap = 0;
+      record.tlSubOf = 0;
+      record.tlTopCount = 0;
       return record;
     }
 

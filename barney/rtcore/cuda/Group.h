@@ -52,6 +52,16 @@ namespace BARNEY_NS {
         /*! 4-wide BVH over the same leaves (WideNode4, see
             TraceInterface.h); null if not built */
         const void *wide4;
+        /*! TMA tensor map (CUtensorMap, device memory) over wide4 as a
+            [nodes x 32 uint32] tensor; null unless BARNEY_TRI_ASYNC_TMA */
+        const void *wide4Tmap;
+        /*! treelet traversal (BARNEY_TRI_TREELET): wide4 is laid out as
+            the top region (nodes [0,tlTopCount), subtrees of more than T
+            nodes) followed by the bottom subtrees, each contiguous;
+            tlSubOf[node] = global subtree id of a bottom-subtree root
+            (~0u otherwise). Null/0 unless built. */
+        const uint32_t *tlSubOf;
+        uint32_t tlTopCount;
       };
 
       virtual DeviceRecord getRecord() = 0;
@@ -66,6 +76,16 @@ namespace BARNEY_NS {
       int    numPrims = 0;
       Prim  *prims    = 0;
     };
+
+    /*! treelet traversal: one entry per bottom subtree of every
+        treelet-laid-out BLAS (global subtree ids) */
+    struct TreeletSub {
+      const void *nodes;     // the BLAS's wide4 array
+      uint32_t    start;     // first node of the subtree
+      uint32_t    size;      // nodes
+    };
+    std::vector<TreeletSub> &treeletSubs();   // host registry (Group.cu)
+    bool &treeletSubsDirty();
 
     struct InstanceGroup : public Group {
       struct InstanceRecord {
@@ -113,6 +133,9 @@ namespace BARNEY_NS {
       float4 *triV = 0;
       /*! 4-wide BVH (device), collapsed from the binary SAH BLAS */
       void *wide4 = 0;
+      void *wide4Tmap = 0;
+      uint32_t *tlSubOf = 0;
+      uint32_t tlTopCount = 0;
     };
     
     struct UserGeomGroup : public GeomGroup {
