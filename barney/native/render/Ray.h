@@ -14,6 +14,13 @@ namespace BARNEY_NS {
 
 #define NEW_RNG 1
 
+#ifndef BARNEY_FAST_NORMALIZE
+# define BARNEY_FAST_NORMALIZE 1
+#endif
+/* 160-byte rays moved with 32-byte accesses (cuda backend; round 26) */
+#ifndef BARNEY_RAY32
+# define BARNEY_RAY32 BARNEY_RTC_CUDA
+#endif
     struct PathState {
       // HDR lighting and path weights must not be limited to half range.
       vec3f    throughput;
@@ -54,8 +61,17 @@ namespace BARNEY_NS {
       // transforms. Preserve the zero normal that identifies volume hits.
       const float scale = max(fabsf(n.x),max(fabsf(n.y),fabsf(n.z)));
       if (scale == 0.f) return n;
+#if BARNEY_FAST_NORMALIZE
+      // scale by the power of two of scale's exponent (exact, no division),
+      // then multiply by rsqrt: the result is stored as half precision.
+      // (three IEEE divisions + 1/sqrt were 10% of the resolve kernel)
+      const uint32_t e = min(__float_as_uint(scale) & 0x7f800000u, 0x7e800000u);
+      n = n * __uint_as_float(0x7f000000u - e);
+      return n * rsqrtf(dot(n,n));
+#else
       n = n / scale;
       return normalize(n);
+#endif
     }
 #endif
 
@@ -112,8 +128,16 @@ namespace BARNEY_NS {
         PackedBSDF::Data hitBSDF;
         bn_float4 missColor;
       };
+#if BARNEY_RAY32
+      /*! pad 144 -> 160 B: every ray is 5 whole 32-byte sectors, moved
+          with 32-byte accesses (no partial-sector writes) */
+      uint32_t _pad32[4];
+#endif
     };
   
+#if BARNEY_RAY32
+    static_assert(sizeof(Ray) == 160, "BARNEY_RAY32: rays are five 32-byte sectors");
+#endif
 #ifndef BARNEY_VEC_QUEUE
 # define BARNEY_VEC_QUEUE 1
 #endif
@@ -122,10 +146,39 @@ namespace BARNEY_NS {
         = 32 B, HitIDs = 16 B; queue arrays are cudaMalloc'ed, so every
         element is 16-byte aligned). Field-by-field copies were dozens of
         4/2-byte loads and stores per ray and saturated the LSU queue. */
+    /*! 32-byte accesses through CUDA 13's 32-byte-aligned vector type:
+        plain loads/stores the compiler schedules freely (256-bit on
+        sm_100, two 128-bit elsewhere). An asm volatile .v8 with a memory
+        clobber pinned the generic resolve kernel's memory ops (m2 +36%) */
+    __rtc_device __forceinline__ void st32(void *p, const uint4 &a, const uint4 &b)
+    {
+      ulonglong4_32a v;
+      v.x = (unsigned long long)a.x | ((unsigned long long)a.y << 32);
+      v.y = (unsigned long long)a.z | ((unsigned long long)a.w << 32);
+      v.z = (unsigned long long)b.x | ((unsigned long long)b.y << 32);
+      v.w = (unsigned long long)b.z | ((unsigned long long)b.w << 32);
+      *(ulonglong4_32a *)__builtin_assume_aligned(p,32) = v;
+    }
+    __rtc_device __forceinline__ void ld32(const void *p, uint4 &a, uint4 &b)
+    {
+      const ulonglong4_32a v = *(const ulonglong4_32a *)__builtin_assume_aligned(p,32);
+      a = make_uint4((unsigned)v.x,(unsigned)(v.x >> 32),(unsigned)v.y,(unsigned)(v.y >> 32));
+      b = make_uint4((unsigned)v.z,(unsigned)(v.z >> 32),(unsigned)v.w,(unsigned)(v.w >> 32));
+    }
     template<typename T>
     __rtc_device __forceinline__ void storeVec(T *dst, const T &v)
     {
       static_assert(sizeof(T) % 16 == 0, "storeVec needs a 16-byte multiple");
+#if BARNEY_RAY32
+      if constexpr (sizeof(T) % 32 == 0) {
+        constexpr int N = sizeof(T)/16;
+        uint4 tmp[N];
+        memcpy(tmp,&v,sizeof(T));
+#pragma unroll
+        for (int i = 0; i < N; i += 2) st32((uint4 *)dst + i,tmp[i],tmp[i+1]);
+        return;
+      }
+#endif
       constexpr int N = sizeof(T)/16;
       uint4 tmp[N];
       memcpy(tmp,&v,sizeof(T));
@@ -139,6 +192,15 @@ namespace BARNEY_NS {
       static_assert(sizeof(T) % 16 == 0, "loadVec needs a 16-byte multiple");
       constexpr int N = sizeof(T)/16;
       uint4 tmp[N];
+#if BARNEY_RAY32
+      if constexpr (sizeof(T) % 32 == 0) {
+#pragma unroll
+        for (int i = 0; i < N; i += 2) ld32((const uint4 *)src + i,tmp[i],tmp[i+1]);
+        T v;
+        memcpy(&v,tmp,sizeof(T));
+        return v;
+      }
+#endif
       const uint4 *s = (const uint4 *)__builtin_assume_aligned(src,16);
 #pragma unroll
       for (int i = 0; i < N; i++) tmp[i] = s[i];
@@ -178,6 +240,12 @@ namespace BARNEY_NS {
         constexpr int NV = (E-B)/16;
         uint4 tail[NV];
         const uint4 *src = (const uint4 *)__builtin_assume_aligned((uint8_t *)this + B,16);
+#if BARNEY_RAY32
+        if constexpr (NV % 2 == 0) {
+#pragma unroll
+          for (int i = 0; i < NV; i += 2) ld32(src + i,tail[i],tail[i+1]);
+        } else
+#endif
 #pragma unroll
         for (int i = 0; i < NV; i++) tail[i] = src[i];
         Ray r;
@@ -190,6 +258,12 @@ namespace BARNEY_NS {
         r.P        = P;
         memcpy(tail,(uint8_t *)&r + B,E-B);
         uint4 *dst = (uint4 *)__builtin_assume_aligned((uint8_t *)this + B,16);
+#if BARNEY_RAY32
+        if constexpr (NV % 2 == 0) {
+#pragma unroll
+          for (int i = 0; i < NV; i += 2) st32(dst + i,tail[i],tail[i+1]);
+        } else
+#endif
 #pragma unroll
         for (int i = 0; i < NV; i++) dst[i] = tail[i];
         this->tMax = t;
@@ -280,7 +354,12 @@ namespace BARNEY_NS {
     inline __rtc_device vec3f Ray::unpackNormal() const
     {
       const vec3f n = (vec3f)shadingNormal;
+#if BARNEY_FAST_NORMALIZE
+      const float l2 = dot(n,n);
+      return l2 > 0.f ? n * rsqrtf(l2) : n;
+#else
       return dot(n,n) > 0.f ? normalize(n) : n;
+#endif
     }
     
     inline __rtc_device

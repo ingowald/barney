@@ -3,7 +3,7 @@
 Everything needed to rebuild and rerun the optimization study on branch
 `opt/trace-sol`: build scripts, the benchmark app, A/B and validation scripts,
 profiling recipes, the analysis/SOL-model scripts, and the full log of results
-(`RESULTS.md`, rounds 1-24; `PLAN.md` is the original study).
+(`RESULTS.md`, rounds 1-26; `PLAN.md` is the original study).
 
 Measured on GB200 (sm_100, no RT cores), CUDA 13.4, driver 610.57, nsys
 2026.3.2.476, ncu 2026.3. Numbers in `RESULTS.md` are ms/frame at 1920x1080,
@@ -105,6 +105,11 @@ default; build it with `build_variant.sh`, then compare with `varab.sh opt var_<
 | 17 | TMA gather4 traversal | `ARCH=100a build_variant.sh tma "-DBARNEY_TRI_ASYNC_KERNELS=1 -DBARNEY_TRI_ASYNC_TMA=1 -DBARNEY_TRI_ASYNC_BLOCK=128 -DBARNEY_TRI_ASYNC_SDEPTH=8 -DBARNEY_TRI_TMA_HOT=128"` | `INST=var_tma asyncab.sh "0 1 2" ...` |
 | 18 | treelet scheduler, TMA subtree ring | `"-DBARNEY_TRI_TREELET=1"` (env `BARNEY_TREELET=0` = m3 on the treelet layout) | varab |
 | 19 | shading kernel before (per-thread appends, 1 block/SM) | `"-DBARNEY_SHADE_MIN_BLOCKS=1 -DBARNEY_SHADE_WARP_APPEND=0"` | varab |
+| 26 | 144-byte rays with 16-byte queue I/O (before) | `"-DBARNEY_RAY32=0"` | varab |
+| 26 | normals by IEEE division + 1/sqrt (before) | `"-DBARNEY_FAST_NORMALIZE=0"` | varab |
+| 25 | while-while traversal with a postponed leaf | `"-DBARNEY_WIDE_WW=1"` | varab |
+| 25 | slabs ordered by ray octant at load time | `"-DBARNEY_WIDE_OCT=1"` | varab |
+| 25 | quantized 64-byte wide nodes | `"-DBARNEY_WIDE_QUANT=1 -DBARNEY_TRI_ASYNC_KERNELS=0"` | varab |
 | 22 | AMR: BVH point query instead of the block hash | (runtime) | `nasa_vol_ab.sh opt X=1 BARNEY_AMR_LUT=0` |
 | 22 | AMR: generic volume kernel m5 instead of m16 / full macro-cell grid | (runtime) | `nasa_vol_ab.sh opt X=1 BARNEY_CONFIG=triSAH=on:amrKernel=off BARNEY_MC_ACTIVE=0` |
 | 23 | AMR work counters (lookups, levels, probe misses, SIMT balance; slow) | `"-DBARNEY_AMR_STATS=1"` | run nasavol, `grep AMRSTATS` |

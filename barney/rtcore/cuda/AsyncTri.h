@@ -59,8 +59,10 @@ namespace tri {
   namespace async {
     enum { ABLOCK = BARNEY_TRI_ASYNC_BLOCK, AWARPS = BARNEY_TRI_ASYNC_BLOCK/32,
            HOT = BARNEY_TRI_TMA_HOT };
+#if BARNEY_TRI_ASYNC_KERNELS
     static_assert(BARNEY_WIDE_SWZ == 2 && !BARNEY_WIDE_QUANT,
                   "async traversal assumes 16-byte swizzled full-precision nodes");
+#endif
     enum { NCH = 7,                        // 16-byte chunks per slot buffer
            SDEPTH = BARNEY_TRI_ASYNC_SDEPTH,
            LDEPTH = 64 - BARNEY_TRI_ASYNC_SDEPTH,

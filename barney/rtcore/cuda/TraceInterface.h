@@ -297,6 +297,15 @@ namespace BARNEY_NS {
 #ifndef BARNEY_WIDE_LEAF_BATCH
 # define BARNEY_WIDE_LEAF_BATCH 2
 #endif
+/* experiments (round 25, both slower, off): BARNEY_WIDE_WW = while-while
+   traversal with a postponed leaf; BARNEY_WIDE_OCT = slabs ordered by
+   the ray octant at load time (no per-pair min/max) */
+#ifndef BARNEY_WIDE_WW
+# define BARNEY_WIDE_WW 0
+#endif
+#ifndef BARNEY_WIDE_OCT
+# define BARNEY_WIDE_OCT 0
+#endif
 /* where to prefetch (modes 1/2): at push time the nearest pushed child
    (or all, see NEAREST_ONLY); at pop time the entry left on top of the
    stack (the likely next pop after the popped node's subtree) */
@@ -420,11 +429,126 @@ namespace BARNEY_NS {
                          int instID, vec2f &bary, bool terminateOnHit,
                          int spBase, StackEntry *s_my, StackEntry *l_ent)
       {
+#if BARNEY_WIDE_WW
+        // while-while traversal with a postponed leaf (Aila & Laine 2009):
+        // a lane that reaches a leaf parks it and keeps walking inner
+        // nodes; leaves run once every lane of the warp has one (or has
+        // no inner node left), so the triangle tests run with more lanes
+        // than in the one-node-per-iteration loop below
+        {
+          const vec3f rcp(1.f/d.x,1.f/d.y,1.f/d.z);
+          const vec3f ood = o * rcp;
+          const float INF = __int_as_float(0x7f800000);
+          const uint32_t DONE = WideNode4::EMPTY;     // never a pushed ref
+          int sp = spBase;
+          auto pop = [&](float &dist) -> uint32_t {
+            while (sp > spBase) {
+              --sp;
+              const StackEntry ent
+                = (sp < SMEM_DEPTH) ? s_my[sp*BLOCK] : l_ent[sp-SMEM_DEPTH];
+              if (__uint_as_float(ent.y) <= tmax) { dist = __uint_as_float(ent.y); return ent.x; }
+            }
+            return DONE;
+          };
+          uint32_t ref = 0, leaf = 0;
+          float refDist = t0, leafDist = 0.f;
+          while (ref != DONE || leaf) {
+            // ---- inner nodes until this lane holds a leaf, while some lane does not
+            while (ref != DONE && !(ref & WideNode4::LEAF)) {
+              const WideChildren wc = loadWide(nodes,ref);
+              uint32_t rf[4] = { wc.rr.x, wc.rr.y, wc.rr.z, wc.rr.w };
+              const float LX[4] = {wc.lx.x,wc.lx.y,wc.lx.z,wc.lx.w}, LY[4] = {wc.ly.x,wc.ly.y,wc.ly.z,wc.ly.w};
+              const float LZ[4] = {wc.lz.x,wc.lz.y,wc.lz.z,wc.lz.w}, HX[4] = {wc.hx.x,wc.hx.y,wc.hx.z,wc.hx.w};
+              const float HY[4] = {wc.hy.x,wc.hy.y,wc.hy.z,wc.hy.w}, HZ[4] = {wc.hz.x,wc.hz.y,wc.hz.z,wc.hz.w};
+              float dd[4];
+#pragma unroll
+              for (int k = 0; k < 4; k++) {
+                const float x0 = fmaf(LX[k],rcp.x,-ood.x), x1 = fmaf(HX[k],rcp.x,-ood.x);
+                const float y0 = fmaf(LY[k],rcp.y,-ood.y), y1 = fmaf(HY[k],rcp.y,-ood.y);
+                const float z0 = fmaf(LZ[k],rcp.z,-ood.z), z1 = fmaf(HZ[k],rcp.z,-ood.z);
+                const float tin
+                  = fmaxf(fmaxf(fminf(x0,x1),fminf(y0,y1)),fmaxf(fminf(z0,z1),t0));
+                const float tout
+                  = fminf(fminf(fmaxf(x0,x1),fmaxf(y0,y1)),fminf(fmaxf(z0,z1),tmax));
+                dd[k] = (tin <= tout) ? tin : INF;
+              }
+              cswap(dd[0],rf[0],dd[1],rf[1]);
+              cswap(dd[2],rf[2],dd[3],rf[3]);
+              cswap(dd[0],rf[0],dd[2],rf[2]);
+              cswap(dd[1],rf[1],dd[3],rf[3]);
+              cswap(dd[1],rf[1],dd[2],rf[2]);
+              if (dd[0] != INF) {
+                const bool v1 = dd[1] != INF, v2 = dd[2] != INF, v3 = dd[3] != INF;
+                const int np = (int)v1 + (int)v2 + (int)v3;
+                if (sp + 3 <= SMEM_DEPTH) {
+                  StackEntry *top = s_my + (sp + np) * BLOCK;
+                  if (v1) top[-1*BLOCK] = make_uint2(rf[1],__float_as_uint(dd[1]));
+                  if (v2) top[-2*BLOCK] = make_uint2(rf[2],__float_as_uint(dd[2]));
+                  if (v3) top[-3*BLOCK] = make_uint2(rf[3],__float_as_uint(dd[3]));
+                  sp += np;
+                } else {
+#pragma unroll
+                  for (int k = 3; k >= 1; k--) {
+                    if (dd[k] == INF) continue;
+                    const StackEntry ent = make_uint2(rf[k],__float_as_uint(dd[k]));
+                    if (sp < SMEM_DEPTH) s_my[sp*BLOCK] = ent;
+                    else if (sp < SMEM_DEPTH+LOCAL_DEPTH) l_ent[sp-SMEM_DEPTH] = ent;
+                    else continue;
+                    ++sp;
+                  }
+                }
+                ref = rf[0]; refDist = dd[0];
+              } else
+                ref = pop(refDist);
+              if (ref != DONE && (ref & WideNode4::LEAF) && !leaf) {
+                leaf = ref; leafDist = refDist;
+                ref = pop(refDist);
+              }
+              if (!__any_sync(__activemask(), leaf == 0)) break;
+            }
+            // ---- leaves: the parked one, then any leaf the walk is at
+            while (leaf) {
+              if (leafDist <= tmax) {
+                const uint32_t ofs = leaf & ((1u << WideNode4::OFS_BITS)-1);
+                const uint32_t cnt = (leaf & ~WideNode4::LEAF) >> WideNode4::OFS_BITS;
+                const float4 *tp = triV + 3*ofs;
+                for (uint32_t i = 0; i < cnt; i += 2) {
+                  const float4 *q1 = tp + 3*min(i+1,cnt-1);
+                  const float4 A0 = __ldg(tp+3*i), B0 = __ldg(tp+3*i+1), C0 = __ldg(tp+3*i+2);
+                  const float4 A1 = __ldg(q1),     B1 = __ldg(q1+1),     C1 = __ldg(q1+2);
+                  float t, u, v;
+                  bool hit = intersectMTfast(A0,B0,C0,o,d,t0,tmax,t,u,v);
+                  if constexpr (CUT) hit = hit && !cut.rejects(t);
+                  if (hit && !accept(instID,ofs+i,t,u,v)) hit = false;
+                  if (hit) { tmax = t; bestPrim = (int)(ofs+i); bary = vec2f(u,v); }
+                  if (i+1 < cnt) {
+                    hit = intersectMTfast(A1,B1,C1,o,d,t0,tmax,t,u,v);
+                    if constexpr (CUT) hit = hit && !cut.rejects(t);
+                    if (hit && !accept(instID,ofs+i+1,t,u,v)) hit = false;
+                    if (hit) { tmax = t; bestPrim = (int)(ofs+i+1); bary = vec2f(u,v); }
+                  }
+                }
+                if (terminateOnHit && bestPrim >= 0) return true;
+              }
+              leaf = 0;
+              if (ref != DONE && (ref & WideNode4::LEAF)) {
+                leaf = ref; leafDist = refDist;
+                ref = pop(refDist);
+              }
+            }
+          }
+          return false;
+        }
+#endif
         const vec3f rcp(1.f/d.x,1.f/d.y,1.f/d.z);
         const vec3f ood = o * rcp;
         const float INF = __int_as_float(0x7f800000);
         int sp = spBase;
         uint32_t ref = 0;
+#if BARNEY_WIDE_OCT
+        uint32_t onx, ony, onz;
+        wideOctOffsets(rcp.x,rcp.y,rcp.z,onx,ony,onz);
+#endif
         BN_PATH(0xffffffffu);
         BN_PATH((uint32_t)(((uintptr_t)nodes >> 7) & 0x0fffffffu));
 #if BARNEY_WIDE_LEAF_PAIR
@@ -520,6 +644,8 @@ namespace BARNEY_NS {
               wc = loadWide(nodes,ref);
 #elif BARNEY_WIDE_STALLTAG
             const WideChildren wc = wcN;
+#elif BARNEY_WIDE_OCT
+            const WideChildren wc = loadWideOct(nodes,ref,onx,ony,onz);
 #else
             const WideChildren wc = loadWide(nodes,ref);
 #endif
@@ -536,10 +662,16 @@ namespace BARNEY_NS {
               const float y0 = fmaf(LY[k],rcp.y,-ood.y), y1 = fmaf(HY[k],rcp.y,-ood.y);
               const float z0 = fmaf(LZ[k],rcp.z,-ood.z), z1 = fmaf(HZ[k],rcp.z,-ood.z);
 #endif
+#if BARNEY_WIDE_OCT && !BARNEY_WIDE_QUANT && !BARNEY_WIDE_SPEC && !BARNEY_WIDE_STALLTAG
+              // x0/y0/z0 come from the near planes (octant-ordered load)
+              const float tin  = fmaxf(fmaxf(x0,y0),fmaxf(z0,t0));
+              const float tout = fminf(fminf(x1,y1),fminf(z1,tmax));
+#else
               const float tin
                 = fmaxf(fmaxf(fminf(x0,x1),fminf(y0,y1)),fmaxf(fminf(z0,z1),t0));
               const float tout
                 = fminf(fminf(fmaxf(x0,x1),fmaxf(y0,y1)),fminf(fmaxf(z0,z1),tmax));
+#endif
 #if BARNEY_WIDE_QUANT
               dd[k] = (tin <= tout && rf[k] != WideNode4::EMPTY) ? tin : INF;
 #else

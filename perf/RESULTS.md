@@ -905,3 +905,60 @@ What is left:
 Upstream on the same scene: nasavol + surface OptiX 66.0 ms (16x), CUDA 158.5 ms (39x).
 Per frame now (nasavol): m18 ~2.2 ms, m3 (capsule) 0.38, m17 0.29, generateRays 0.21,
 shadeRays 0.16.
+
+## Round 25: closing the triangle-traversal gap -- four attempts, none kept (2026-11-21)
+
+Fresh ncu of gen-1 m3 (blobs 4.2M): 1.21 ms, 832M warp instructions, 9.7 of 32 lanes, issue
+66%, 27 warps/SM, L1 hit 62%, L1 data pipe 46% of peak, DRAM 7%. By line: inner-node box
+test + sort at 13 lanes (~45% of instructions), leaf triangle tests at 3.5 lanes (~20%), pops
+at 2.4-6 lanes (~10%). Long scoreboard (node and triangle loads) is the top stall.
+
+| variant (ms/frame, blobs 4.2M / 125M) | | | gen-1 m3 |
+|---|---|---|---|
+| m3 (round 24) | 3.34 | 5.41 | 1.21 ms, 832M inst, 9.65 lanes |
+| while-while with a postponed leaf (Aila-Laine; `-DBARNEY_WIDE_WW=1`) | 3.45 | 5.63 | 1.28 ms, 898M inst, 9.88 lanes |
+| shared-memory carveout preference 25 / 40 / 50 / 75 / 100% (runtime, removed) | 3.58 / 3.39 / 3.33 / 3.40 / 3.41 | 5.70 / 5.39 / 5.32 / 5.44 / 5.44 | default = best |
+| slabs ordered by the ray octant at load (`-DBARNEY_WIDE_OCT=1`): no min/max per slab pair | 3.38 | 5.59 | 1.23 ms, 790M inst (-5%), identical image |
+| quantized 64-byte nodes (`-DBARNEY_WIDE_QUANT=1`, re-test) | 3.78 | 6.41 | 1.48 ms, 1,048M inst, L1 hit 62.7% |
+
+- Postponing leaves raises lanes only 2% (bounce rays visit ~2 leaves each, too few to gather
+  a warp's worth) and costs 8% instructions.
+- 5% fewer instructions (octant slabs) is slower: the kernel is not issue-bound.
+- Half-size nodes leave the L1 hit rate unchanged: the misses are first touches by incoherent
+  bounce rays, not capacity misses; the extra decode ALU and looser boxes cost 13-18%.
+- So the "1.5x" was measured against the L1 data-pipe throughput floor, which is not what
+  binds: m3 is bound by the latency of first-touch node/triangle loads at the occupancy the
+  64-register budget allows (27-32 warps). Ways past it change the work, not the kernel:
+  fewer node visits per ray (BVH quality, e.g. spatial splits) or coherence between the rays
+  in flight (regrouping, which lost twice: rounds 2 #22, 16, 18).
+- Rest of the blobs frame: shadeRays 0.63 ms, resolve m8 0.43, generateRays 0.19 (36%).
+
+## Round 26: ray queue, resolve and shading kernels (2026-11-21)
+
+Whole-frame ncu (blobs 4.2M): outside traversal, generateRays 0.19, resolve m8 0.43 and
+shadeRays 0.63 ms per frame, all long-scoreboard bound at 30-47% DRAM. Bytes per ray showed the
+queue I/O: resolve gen 0 sent 853 MB L1->L2 for 2.09M rays (408 B/ray), and generateRays read
+290 MB from DRAM while reading nothing through L1 -- L2 filling partially written sectors. A
+144-byte ray at a 144-byte stride starts mid-sector every other ray, and every 16-byte store
+is a partial-sector write.
+
+| change | effect |
+|---|---|
+| `BARNEY_RAY32` (default on the cuda backend): Ray padded 144 -> 160 B (five 32-byte sectors); queue I/O and `setHit`'s tail as 32-byte accesses (`ulonglong4_32a`: 256-bit on sm_100) | generateRays 0.191 -> 0.106 ms, shadeRays 0.634 -> 0.599; blobs -2.8%, instances -3.3% |
+| `normalizeSurfaceNormal` / `unpackNormal`: scale by the power of two of the largest component (exact) and multiply by `rsqrtf`, instead of 3 IEEE divisions + 1/sqrt (`BARNEY_FAST_NORMALIZE`) | resolve m8 0.435 -> 0.404 ms |
+| radiance accumulation: one 16-byte vector `atomicAdd(float4*)` instead of three scalar ones | with the above, shadeRays 0.599 -> 0.569 ms |
+
+- The first RAY32 version used `asm volatile` .v8 loads/stores with a memory clobber: it pinned
+  the memory ops of the generic resolve kernel m2 (volume worlds: 0.66 -> 0.90 ms, volume
+  scene +5.7%). Through the compiler-visible 32-byte type: m2 0.72 ms, volume scene 3.76 ms
+  (3.71 with 144-byte rays; still -2% vs round 25 with the other changes).
+- Normals now round differently, so random bounce directions diverge: noise-level image changes
+  (mean signed <= 0.004/255, worst block ~1.5/255 at 20 frames).
+- Lost: shade register cap 4 / 2 blocks (0.59 / 0.74 ms vs 0.57 at 3); block-level append (the
+  block's shadow rays, then its bounce rays, so next-pass warps hold one kind): gen-1 traversal
+  lanes 9.65 -> 9.55, no change -- mixed shadow/bounce warps are not what idles lanes.
+
+validate.sh 78/78. vs round 25 (ms/frame): blobs 3.33 -> 3.21 (-3.5%), instances -3.9%,
+blobs+cut -3.9%, zoo -3.4%, mixed -2.6%, mixed+cut -2.3%, volume -2.0%, tubes -1.9%, spheres
+-1.6%, alphamix -1.5%, volmix -1.2%, alpha +0.2%. NASA: nasavol 3.06 ms, + surface 4.13 ms.
+Frame now (blobs 4.2M): traversal m3 2.18, shadeRays 0.57, resolve m8 0.40, generateRays 0.11.

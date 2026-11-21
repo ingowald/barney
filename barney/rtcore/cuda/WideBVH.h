@@ -133,6 +133,35 @@ namespace BARNEY_NS {
 # endif
       return c;
     }
+    /*! loadWide with the slabs ordered by the ray's octant: lx/ly/lz get
+        the near planes, hx/hy/hz the far ones. on{x,y,z} = byte offset of
+        the near plane's float4 within the node (wideOctOffsets), so the
+        box test needs no min/max per slab pair. Same loads as loadWide */
+    __device__ __forceinline__
+    void wideOctOffsets(float rx, float ry, float rz,
+                        uint32_t &onx, uint32_t &ony, uint32_t &onz)
+    {
+      onx = rx < 0.f ? 48u : 0u;            // float4 3 (hx) or 0 (lx)
+      ony = ry < 0.f ? 64u : 16u;           //        4 (hy) or 1 (ly)
+      onz = rz < 0.f ? 80u : 32u;           //        5 (hz) or 2 (lz)
+    }
+    __device__ __forceinline__
+    WideChildren loadWideOct(const WideNode4 *nodes, uint32_t idx,
+                             uint32_t onx, uint32_t ony, uint32_t onz)
+    {
+      WideChildren c;
+      const uintptr_t base = (uintptr_t)(nodes + idx);
+# if BARNEY_WIDE_SWZ == 2
+      const uint32_t  s    = (idx & 7u) << 4;
+# else
+      const uint32_t  s    = 0;
+# endif
+      auto at = [&](uint32_t ofs) { return (const float4 *)(base | (s ^ ofs)); };
+      c.lx = __ldg(at(onx)); c.ly = __ldg(at(ony)); c.lz = __ldg(at(onz));
+      c.hx = __ldg(at(48u - onx)); c.hy = __ldg(at(80u - ony)); c.hz = __ldg(at(112u - onz));
+      c.rr = __ldg((const uint4 *)at(96u));
+      return c;
+    }
 #endif
 
   }

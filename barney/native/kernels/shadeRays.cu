@@ -174,12 +174,24 @@ __rtc_global BARNEY_SHADE_BOUNDS void _shadeRays(const rtc::ComputeInterface &rt
       if (auxTiles.depth && incomingZ < auxTiles.depth[tileID].f[tileOfs])
         auxTiles.depth[tileID].f[tileOfs] = incomingZ;
     }
+#if BARNEY_RTC_CUDA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    static_assert(sizeof(AccumTile) % 16 == 0 && sizeof(vec4f) == 16,
+                  "accum entries must be 16-byte aligned for the vector atomic");
+    // one 16-byte vector atomic instead of three scalar ones (same
+    // contributions: non-positive and NaN components add nothing)
+    if (fragment.x > 0.f || fragment.y > 0.f || fragment.z > 0.f)
+      ::atomicAdd((float4 *)&out,
+                  make_float4(fragment.x > 0.f ? fragment.x : 0.f,
+                              fragment.y > 0.f ? fragment.y : 0.f,
+                              fragment.z > 0.f ? fragment.z : 0.f, 0.f));
+#else
     if (fragment.x > 0.f)
       rt.atomicAdd(&out.x, fragment.x);
     if (fragment.y > 0.f)
       rt.atomicAdd(&out.y, fragment.y);
     if (fragment.z > 0.f)
       rt.atomicAdd(&out.z, fragment.z);
+#endif
   }
 }
 #endif
