@@ -26,6 +26,23 @@ namespace BARNEY_NS {
 #if RTC_DEVICE_CODE
       __forceinline__ __rtc_device static
       void run(rtc::TraceInterface &ti);
+#if BARNEY_RTC_CUDA
+      /*! the trace kernels' body with a given user-geometry dispatcher;
+          runMode<M> picks it at compile time (mode 16: the AMR one), so
+          each kernel sees exactly one traceRayT instantiation -- choosing
+          at run time made the inliner see both and stop inlining (m15
+          shrank from 89K to 15K instructions, +18% time) */
+      template<typename Dispatch>
+      __forceinline__ __rtc_device static
+      void runWith(rtc::TraceInterface &ti);
+      template<int M>
+      __forceinline__ __rtc_device static
+      void runMode(rtc::TraceInterface &ti)
+      {
+        if constexpr (M == 16 || M == 17 || M == 18) runWith<SplitTraceDispatchAmr>(ti);
+        else runWith<SplitTraceDispatch>(ti);
+      }
+#endif
 
       /*! packet kernels (split mode 6): the ray of queue slot 'rayID',
           set up exactly as run() sets it up; false if out of range
@@ -99,8 +116,18 @@ namespace BARNEY_NS {
     };
 
 #if RTC_DEVICE_CODE
+#if BARNEY_RTC_CUDA
     __forceinline__ __rtc_device
     void TraceRays::run(rtc::TraceInterface &ti)
+    { runWith<SplitTraceDispatch>(ti); }
+
+    template<typename Dispatch>
+    __forceinline__ __rtc_device
+    void TraceRays::runWith(rtc::TraceInterface &ti)
+#else
+    __forceinline__ __rtc_device
+    void TraceRays::run(rtc::TraceInterface &ti)
+#endif
     {
       const int rayID
         = ti.getLaunchIndex().x
@@ -159,7 +186,7 @@ namespace BARNEY_NS {
         }
         if (t1 <= t0) t1 = t0; // empty: a miss
       }
-      ti.template traceRayT<SplitTraceDispatch>(lp.accel,
+      ti.template traceRayT<Dispatch>(lp.accel,
                   rOrg,
                   dir,
                   t0,

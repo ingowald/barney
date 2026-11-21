@@ -112,6 +112,10 @@ namespace BARNEY_NS {
       /*! host: every instance's group is a triangle group with a 4-wide
           BVH, so the wide-only traverse kernel (mode 3) can run it */
       bool            allWide = false;
+      /*! host: at least one triangle instance, and every triangle
+          instance's group has a 4-wide BVH (other groups may exist: the
+          wide-only kernel skips them) */
+      bool            triWide = false;
       bvh3f bvh = { 0,0,0,0 };
       const std::vector<Group *>  groups;
       const std::vector<int>      instanceIDs;

@@ -75,6 +75,10 @@ namespace BARNEY_NS {
         }
       }
 
+      /*! AMR resolve (m17 only; see SplitTraceDispatchAmr) */
+      static __forceinline__ __rtc_device
+      bool resolveAmr(int kind, rtc::TraceInterface &ti) { return false; }
+
       static __forceinline__ __rtc_device
       bool resolveTriangles(rtc::TraceInterface &ti)
       {
@@ -136,6 +140,31 @@ namespace BARNEY_NS {
         if (OptixGlobals::hitOnInvisibleSide(OptixGlobals::get(ti),
                                              ti.getRayTmax(),ti))
           ti.ignoreIntersection();
+      }
+    };
+
+    /*! dispatcher of the AMR-volume kernels (modes 16/17: worlds of
+        triangles + block-structured AMR volumes only, host-checked): the
+        volume program is inlined instead of called through the all-kinds
+        switch, so these kernels keep their own register count and can be
+        capped. A separate type (chosen in TraceRays::run, where the mode
+        is a literal) so that no other kernel compiles this code. */
+    struct SplitTraceDispatchAmr : public SplitTraceDispatch {
+      static __forceinline__ __rtc_device
+      bool intersectAll(int kind, rtc::TraceInterface &ti)
+      {
+        if (kind != SPLIT_KIND_VOL_AMR) return false;
+        MCVolumeAccel<BlockStructuredCuBQLSampler>
+          ::template isProgImpl<VOL_TRAVERSE>(ti);
+        return true;
+      }
+      static __forceinline__ __rtc_device
+      bool resolveAmr(int kind, rtc::TraceInterface &ti)
+      {
+        if (kind != SPLIT_KIND_VOL_AMR) return false;
+        MCVolumeAccel<BlockStructuredCuBQLSampler>
+          ::template isProgImpl<VOL_RESOLVE>(ti);
+        return true;
       }
     };
 #endif

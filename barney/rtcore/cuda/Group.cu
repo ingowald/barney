@@ -160,14 +160,20 @@ namespace BARNEY_NS {
       int numInstances = groups.size();
       std::vector<InstanceRecord> h_instances(numInstances);
       allWide = numInstances > 0;
+      bool anyTri = false, triNotWide = false;
       for (int instID=0;instID<numInstances;instID++) {
         auto &inst = h_instances[instID];
         inst.group = ((GeomGroup*)groups[instID])->getRecord();
         if (!inst.group.isTrianglesGroup || !inst.group.wide4) allWide = false;
+        if (inst.group.isTrianglesGroup) {
+          anyTri = true;
+          if (!inst.group.wide4) triNotWide = true;
+        }
         inst.worldToObjectXfm = rcp(xfms[instID]);
         inst.objectToWorldXfm = xfms[instID];
         inst.ID = instanceIDs.empty()?instID:instanceIDs[instID];
       }
+      triWide = anyTri && !triNotWide;
       if (d_instanceRecords) {
         BARNEY_CUDA_CALL(Free(d_instanceRecords));
         d_instanceRecords = 0;

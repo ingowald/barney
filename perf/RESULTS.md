@@ -738,3 +738,170 @@ gen 0/1 0.299 / 0.253 ms (-16% / -17%), 10.3 warps/SM, issue 19/28%.
 Validation (validate_r19.txt) 78/78; vs round 14: blobs -3.7%, instances -4.7%, alpha -1.3%,
 mixed -1.9%, spheres -2.5%, volume -2.0%, blobs+cut -3.9%, mixed+cut -2.4%, others -0.4..-1.1%,
 volmix+cut 0.0%.
+
+## Round 20: a representative scene from real data (NASA LAVA capsule) (2026-11-20)
+
+Genesis capsule, Mach 1.44, wall-modelled LES (LAVA Cartesian, Chombo HDF5, 10 AMR levels,
+338K 8^3 blocks, 173M cells; finest dx 0.0037 m). `perf/data/prepare_nasa.sh`:
+`nasa_iso.py` (vectorized marching tetrahedra per level on cell centres, cells covered by
+the next level skipped; Mach 1.0: 37.5M triangles in ~4 min, 32.3M of them on level 9;
+Mach 1.0 + 1.3: 77.9M, but 1.3 encloses the camera as a shell) and `nasa_amr.py` (the
+field as blockStructured blocks, 0.7 GB). Bench scenes `nasa` and `nasavol` (perf/README.md).
+
+opt build, one GB200, 1920x1080, 1 spp, 20 frames (images tcrt/data/nasa/*.png):
+
+| scene | ms/frame | per frame (nsys) |
+|---|---|---|
+| nasa: capsule + sonic surface (37.6M tris) | 2.19 | m3 ~1.4 ms (3 passes) |
+| nasavol: capsule + AMR Mach volume | 48.5 | m5 (volume traversal) ~46 ms |
+| nasavol + sonic surface | 62.2 | m5 ~60 ms |
+
+Scene build: BSField_rasterGrids (macro-cell rasterization of the AMR field) 11.3 s once.
+With a volume in the frame, the AMR volume traversal (m5) is ~95% of the frame time.
+
+Speedup on the NASA scenes (`scripts/nasa_ab.sh`, one GB200, 1080p, 1 spp, 20 frames, ms/frame):
+
+| scene | this branch | fork before trace opts (li_p1) | upstream OptiX | upstream CUDA |
+|---|---|---|---|---|
+| nasa (capsule + sonic surface, 37.6M tris) | 2.11 | 5.57 | 9.17 | 16.89 |
+| nasavol (capsule + AMR Mach volume) | 49.2 | 59.0 | 33.8 | 60.5 |
+| nasavol + sonic surface | 61.6 | 138.1 | 66.2 | 158.0 |
+
+Surfaces: 8.0x upstream CUDA, 4.3x upstream OptiX (images differ by traversal-order noise,
+worst 16x16 block <= 2.7/255 at 20 frames). Volume only: 1.23x upstream CUDA, but upstream
+OptiX is 1.45x faster than this branch (its volume path, not touched by these optimizations).
+Surface + volume: 2.6x upstream CUDA, 1.07x upstream OptiX.
+
+## Round 21: profile of the volume path on the NASA scene (2026-11-20)
+
+nasavol (capsule + 10-level AMR Mach volume, 338K blocks), opt build: 49.2 ms/frame; upstream
+OptiX 33.8. ncu (`tcrt/sol/vol/nasavol_frame.ncu-repz`), volume traversal kernel m5:
+
+| m5 launch | rays | time | ns/ray | active lanes | warps/SM | issue | L1 hit |
+|---|---|---|---|---|---|---|---|
+| camera rays | 2.09M | 28.9 ms | 14 | 7.4 / 32 | 4.5 | 26% | 93% |
+| first bounce | 270K | 14.6 ms | 54 | 3.2 / 32 | 6.0 | 25% | 89% |
+| second bounce | 16K | 2.6 ms | 160 | 2.7 / 32 | 5.3 | 22% | 88% |
+
+- Camera launch: 6.8G warp instructions = ~24K thread instructions per ray. 73% of the
+  instructions (56% of the stall samples) are in cuBQL `fixedBoxQuery`: every Woodcock sample
+  does a point query from the root of a 4-wide BVH over all 338K blocks and blends the tent basis
+  functions of all overlapping blocks (all levels). DDA over the macro-cell grid 10%, the field
+  interpolation itself 5.5%. Not memory-bound (L1 89-93%, L2 traffic negligible): instruction-
+  and divergence-bound at minimum occupancy.
+- m5: 254 registers, 2,168 B stack, 1 block of 256 = 8 warps/SM. A register cap does not compile:
+  m5 calls `SplitTraceDispatch::intersectAll` as a real (non-inlined) function with 254 regs
+  (ptxas: "max regcount of 128 calls function ... with regcount of 254").
+- Macro cells: MC_GRID_SIZE 512 over the whole 60x151x151 domain = ~0.3 units, coarse against
+  the refined capsule/wake features (finest dx 0.0037): high majorants, many null collisions.
+- Scene build: BSField_rasterGrids 11.3 s (one thread per block, 512 cells each rasterized into
+  the macro-cell grid with atomics; coarse cells cover many macro cells).
+- Upstream OptiX (same sampler code): 32 ms per frame in optixLaunch vs ~46 ms in m5.
+
+## Round 22: AMR volume path, hash lookup and a dedicated kernel (2026-11-20)
+
+nasavol 48.7 -> 7.30 ms/frame (surface + volume 61.6 -> 8.79), images identical or
+unbiased noise (active-range clipping changes the random sequence; checked at 100 frames,
+worst 16x16 block 1.37/255).
+- Block lookup table (`BlockStructuredCuBQLSampler::Lut`): Chombo-style fields (all blocks
+  B^3 bricks aligned to B) get an open-addressing hash (level, brick) -> block, built on the
+  host; a sample visits the 2x2x2 cells around P per level (the same contributions as the
+  BVH box query), with a single-brick fast path (8 loads at fixed offsets) and 32-bit
+  hashing. `BARNEY_AMR_LUT=0`: BVH query.
+- m16: AMR-only worlds (triangles + block-structured volumes, no cut plane / coverage)
+  run the traverse pass in their own kernel with the AMR program inline
+  (`SplitTraceDispatchAmr`), capped at 32 registers (`BARNEY_AMR_MIN_BLOCKS`, default 8);
+  m5 could not be capped (it calls the all-kinds dispatcher, 254 registers).
+  `BARNEY_CONFIG=amrKernel=off`: m5.
+- Macro-cell DDA clipped to the range of macro cells with majorant > 0 (`dda3Range`,
+  `BARNEY_MC_ACTIVE=0`: full grid).
+- Macro-cell rasterization: one block per AMR block, threads over cells (load 11.4 -> 0.2 s).
+- Two inlining regressions found by validation and fixed: a `__forceinline__` AMR call in a
+  run-time mode ternary bloated m1 (3,512 -> 4,096 SASS instructions, 2.25x slower), and two
+  `traceRayT` instantiations in `TraceRays::run` made the inliner shrink m15 (89,648 ->
+  14,536 instructions, +18% on spheres/mixed/tubes). The dispatcher type is now chosen at
+  compile time per kernel (`TraceRays::runMode<M>`); every pre-existing kernel has its r19
+  size again.
+
+## Round 23: AMR volume to 3.5 ms (2026-11-21)
+
+Stats (`-DBARNEY_AMR_STATS=1`, printed per m16 launch) showed where the 7.3 ms went:
+- the warps' work is balanced (warp sum / (max x lanes) = 0.95), yet 3-5 of 32 lanes were
+  active: the Woodcock loop nested in the DDA lambda nested in the level loop made lanes that
+  leave a loop at different iterations run the expensive sample in separate passes;
+- every sample visited all 10 levels (18 hash lookups) although **1.05 levels have data**:
+  LAVA writes leaf-only AMR (coarse boxes under finer levels are absent: level 0 has 368 of
+  400 boxes), so the `nested` early exit never applied and 95% of lookups missed.
+
+| step (nasavol, ms/frame) | | |
+|---|---|---|
+| round 22 | 7.28 | |
+| block's scalar offset in the hash entry (one dependent load less per level) | 7.20 | |
+| DDA + Woodcock as one loop (`dda3Woodcock`, `BARNEY_VOL_FLAT`), same random sequence | 6.33 | identical image |
+| level mask tree, 8^3 fanout, depth 3 (8.6 GB, 41 s build: experiment) | 3.78 | identical |
+| same, depth 1 (22 MB) / depth 2 (4.3 GB) | 4.31 / 3.74 | 2.82 / 1.37 levels per sample |
+| per-brick pruning sets / 26-neighbour coverage pruning (leaf-only) | 4.31 / 4.50 | 2.47 / 1.69 levels, ALU cost > savings |
+| per-brick 4^3 sub-cell level masks, found via a hint level, then probing the containing levels | 4.05 | 1.18 levels, 2.5 lookups |
+| hash load factor 1/8 (`BARNEY_AMR_LUT_LOAD`, default 8) | 3.95 | |
+| m17: AMR resolve kernel (triangles + AMR resolve inline, no function pointers; 164 regs vs m2 254) | 3.86 | resolve 482 -> 386 us |
+| traverse stores the sampled scalar in the hit record, resolve maps it (no re-sample) | **3.50** | resolve 386 -> 174 us |
+
+Tree budget sweeps (fanout 2/4/8, 256 MB-1 GB budgets: 4.0-4.3 ms) showed that no spatial
+tree is both small and precise: the level-8/9 mosaic puts 2-level bands everywhere in the
+refined region; precision has to be per brick. Final scheme (`Lut` in
+`BlockStructuredCuBQLSampler.h`): a depth-1 mask tree (22 MB) gives candidate levels plus a
+hint level; the brick containing P on the hint level (else the next containing level) gives
+the exact level set of P's sub-cell (43 MB); levels are still summed in ascending order, so
+results are unchanged. Build: 0.55 s (sub-cell masks on host threads).
+
+Result (one GB200, 1080p, 1 spp, 20 frames):
+
+| scene | round 21 | round 22 | now | upstream OptiX | upstream CUDA |
+|---|---|---|---|---|---|
+| nasavol | 49.2 | 7.30 | **3.50** | 33.8 | 60.5 |
+| nasavol + sonic surface | 61.6 | 8.79 | **6.83** | 66.3 | 158.9 |
+
+Images: vs the BVH-query reference (`BARNEY_AMR_LUT=0`, 19.8 ms) one pixel differs by more
+than 8/255 (as in round 22). `validate.sh`: 78/78 pass, no scene slower than r19 by more than
+1% (volume scenes 1-2% faster); every pre-existing kernel has its r19 SASS size.
+
+Per launch now (camera / bounce / bounce): m16 1.44 / 0.87 / 0.40 ms, m17 174 / 55 / 20 us.
+What is left:
+- m16 camera launch: 7.9 of 32 lanes active, 54% of the lanes have no volume work;
+  12 Woodcock samples per collision (92% null collisions: macro cells are ~80 level-9
+  cells wide around the shocks); probe misses 0.4 per sample.
+- Bounce launches are one partial wave each (1,056 and 64 blocks): latency of the longest ray.
+- Surface + volume: the 37.5M sonic-surface triangles cost 3.3 ms inside m16 (generic two-level
+  traversal) vs ~1.4 ms in the triangles-only m3; next step is a split pass (m3 for the
+  triangles, then the volume instances only, clipped to the recorded hit).
+- Register cap of m16: 6 blocks is 2% faster with the surface, 1% slower without; kept at 8.
+- With everything else in place, the nested loops (`-DBARNEY_VOL_FLAT=0`) cost 3.94 ms:
+  the flat loop is still worth 11% (identical image).
+
+## Round 24: triangles first in AMR worlds; straddling stencils (2026-11-21)
+
+| change | nasavol | nasavol + sonic surface |
+|---|---|---|
+| round 23 | 3.47 | 6.68 |
+| mode 18: m3 traces the triangles first (wide-only, skips the volume instances), then the AMR kernel traverses the volumes only, from the recorded hit and clipped to it (`BARNEY_CONFIG=amrTriFirst=off`: m16) | 3.37 | **4.44** |
+| per-block table of the 7 same-level neighbours' offsets: a 2x2x2 stencil straddling brick faces (33% of levels) does one lookup + one 32-byte load instead of a hash probe per brick (`BARNEY_AMR_NBR=0`: off) | 3.14 | 4.38 |
+| m16/m18 at 48 registers (`BARNEY_AMR_MIN_BLOCKS` 8 -> 5) | **3.09** | **4.21** |
+
+- Triangles first: per frame m3 1.34 ms + m18 1.98 ms vs m16 5.47 ms (the triangles had gone
+  through the generic two-level walk under m16's register cap). The volume's random numbers
+  are drawn in a different traversal order: unbiased noise (worst 16x16 block 2.13 -> 1.11
+  at 20 -> 100 frames, mean +0.001). The capsule-only scene uses it too (its capsule is
+  triangles). Against the BVH-query reference at 100 frames: 1 / 0 pixels differ.
+- Neighbour table: identical image (0 px), 11 MB.
+- Macro-cell grid resolution (`BARNEY_AMR_MC_GRID`, default 512 along the longest axis):
+  1024 / 1536 halve / third the camera samples (13.8 -> 7.2 -> 5.3 per collision) but the DDA
+  takes more steps (4.0 -> 5.6 -> 7.2 cells per ray): 3.14 -> 2.80 ms at 1024, for ~5 GB of
+  grid (vs 0.64 GB) and 1.2 s build; kept as an option, not the default. An exact two-stage
+  null-collision test against a finer point-queried bound would keep the random sequence,
+  but every layout costs GBs (dense fine ranges) or rebuilding on transfer-function changes.
+- Lost: a per-ray cache of the last containing brick (skip tree + probe for the next sample):
+  3.16 vs 3.10 ms -- camera rays take < 1 sample on average, the registers cost more.
+
+Upstream on the same scene: nasavol + surface OptiX 66.0 ms (16x), CUDA 158.5 ms (39x).
+Per frame now (nasavol): m18 ~2.2 ms, m3 (capsule) 0.38, m17 0.29, generateRays 0.21,
+shadeRays 0.16.

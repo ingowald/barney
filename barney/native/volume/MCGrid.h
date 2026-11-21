@@ -115,6 +115,9 @@ namespace BARNEY_NS {
       typedef std::shared_ptr<MajorantsGrid> SP;
       struct DD : public MCGrid::DD {
         float *majorants;
+        /*! cells with a non-zero majorant lie in [activeLo, activeHi]
+            (activeHi < activeLo: none) */
+        vec3i activeLo, activeHi;
       
         inline __rtc_device
         float majorant(vec3i cellID) const
@@ -146,6 +149,7 @@ namespace BARNEY_NS {
       DD getDD(Device *device);
 
       vec3i dims { 0, 0, 0 };
+      vec3i activeLo { 0, 0, 0 }, activeHi { -1, -1, -1 };
       MCGrid::SP const mcGrid;
       const DevGroup::SP devices;
     };

@@ -49,6 +49,8 @@ namespace BARNEY_NS {
       {}
       static inline __device__ bool resolveTriangles(TraceInterface &ti)
       { return false; }
+      static inline __device__ bool resolveAmr(int kind, TraceInterface &ti)
+      { return false; }
       static inline __device__ bool resolveUser(int kind, TraceInterface &ti)
       { return false; }
     };
@@ -93,6 +95,46 @@ namespace BARNEY_NS {
 # define BN_TRAV_STAT(i)
 # define BN_TRAV_RAYFLAGS(f)
 #endif
+/* BARNEY_AMR_STATS: work counters of the AMR volume kernel (m16):
+   [0] volume tests [1] DDA cells [2] DDA cells with majorant > 0
+   [3] Woodcock samples [4] levels sampled [5] single-brick levels
+   [6] multi-brick levels [7] hash lookups; printed after each m16 launch */
+#ifndef BARNEY_AMR_STATS
+# define BARNEY_AMR_STATS 0
+#endif
+#if BARNEY_AMR_STATS
+    /* [8..11]: SIMT load balance of the per-lane work (DDA cells + levels
+       sampled): sum of lane work, sum of warp max x lanes, busy lanes, lanes */
+    static __device__ unsigned long long g_amrStats[16];
+    static __device__ unsigned g_amrWork[1<<22];
+    inline __device__ unsigned &amrWorkSlot()
+    {
+      const unsigned gid = ((blockIdx.y*gridDim.x+blockIdx.x)*blockDim.y
+                            + threadIdx.y)*blockDim.x + threadIdx.x;
+      return g_amrWork[gid & ((1u<<22)-1)];
+    }
+# define BN_AMR_STAT(i,n)                                                \
+    { atomicAdd(&::BARNEY_NS::rtc::g_amrStats[i],(unsigned long long)(n)); \
+      if ((i) == 1 || (i) == 4) ::BARNEY_NS::rtc::amrWorkSlot() += (n); }
+# define BN_AMR_WORK_BEGIN(M) if (M == 16 || M == 18) ::BARNEY_NS::rtc::amrWorkSlot() = 0;
+# define BN_AMR_WORK_END(M)                                             \
+    if (M == 16 || M == 18) {                                           \
+      const unsigned m = __activemask();                                \
+      const unsigned w = ::BARNEY_NS::rtc::amrWorkSlot();               \
+      const unsigned s = __reduce_add_sync(m,w), x = __reduce_max_sync(m,w); \
+      const unsigned b = __popc(__ballot_sync(m,w > 0)), l = __popc(m); \
+      if (((threadIdx.y*blockDim.x+threadIdx.x) & 31) == __ffs(m)-1) { \
+        atomicAdd(&::BARNEY_NS::rtc::g_amrStats[8],(unsigned long long)s); \
+        atomicAdd(&::BARNEY_NS::rtc::g_amrStats[9],(unsigned long long)x*l); \
+        atomicAdd(&::BARNEY_NS::rtc::g_amrStats[10],(unsigned long long)b); \
+        atomicAdd(&::BARNEY_NS::rtc::g_amrStats[11],(unsigned long long)l); \
+      }                                                                 \
+    }
+#else
+# define BN_AMR_WORK_BEGIN(M)
+# define BN_AMR_WORK_END(M)
+# define BN_AMR_STAT(i,n)
+#endif
 /* BARNEY_TRAV_PATHDUMP: record the visit sequence of the first
    BN_PD_RAYS rays of every m3 launch (treelet model, tcrt/sol/treelet):
    per BLAS walk 0xffffffff, tree id (wide array address >> 7), then each
@@ -127,9 +169,9 @@ namespace BARNEY_NS {
    so the generic kernels keep cuBQL's binary BLAS */
 # define BARNEY_WIDE_HOOK_MODE(m) false
 #elif BARNEY_WIDE_HOOK_ALL
-# define BARNEY_WIDE_HOOK_MODE(m) ((m) == 1 || (m) == 5 || (m) == 12)
+# define BARNEY_WIDE_HOOK_MODE(m) ((m) == 1 || (m) == 5 || (m) == 12 || (m) == 16)
 #else
-# define BARNEY_WIDE_HOOK_MODE(m) ((m) == 5)
+# define BARNEY_WIDE_HOOK_MODE(m) ((m) == 5 || (m) == 16)
 #endif
 #if BARNEY_TRI_TRAVERSE_V2
     /*! lean two-level traversal for the triangles-only kernel (mode 3).
@@ -1149,7 +1191,7 @@ namespace BARNEY_NS {
         return;
       }
       const bool traverseOnly
-        = (mode == 1 || mode == 3 || mode == 4 || mode == 5 || mode == 7
+        = (mode == 1 || mode == 3 || mode == 4 || mode == 5 || mode == 16 || mode == 18 || mode == 7
            || mode == 9 || mode == 12 || mode == 13);
       prd = prdPtr;
       world.org = org;
@@ -1201,7 +1243,7 @@ namespace BARNEY_NS {
         return;
       }
 #endif
-      if (mode == 2 || mode == 8 || mode == 15) {
+      if (mode == 2 || mode == 8 || mode == 15 || mode == 17) {
         // ---- resolve: shade the recorded closest hit exactly once
         // (mode 8: triangles-only worlds, no function pointers at all)
         if (!model || !model->instanceRecords) return;
@@ -1223,6 +1265,13 @@ namespace BARNEY_NS {
         rejectThisHit = false;
         if (mode == 8) {
           UserDispatch::resolveTriangles(*this);
+          return;
+        }
+        if (mode == 17) {
+          // AMR-only worlds (m16 traverse): triangles + the AMR volume
+          // resolve inline, capped registers (m2: 254, 7% occupancy)
+          if (group.isTrianglesGroup) UserDispatch::resolveTriangles(*this);
+          else UserDispatch::resolveAmr(header->kind,*this);
           return;
         }
         if (mode == 15) {
@@ -1249,6 +1298,22 @@ namespace BARNEY_NS {
         return;
       }
       
+      if (mode == 18) {
+        // volumes after the triangle pass (m3): start from its recorded
+        // hit; the volumes are traversed only up to it
+        const HitRecord h = hitRecords[splitRayIdx];
+        if (h.primID >= 0) {
+          const GeomGroup::DeviceRecord &g
+            = model->instanceRecords[h.instID].group;
+          accepted.tMax   = h.tMax;
+          accepted.primID = h.primID;
+          accepted.geomID = h.geomID;
+          accepted.instID = h.instID;
+          accepted.triangleBarycentrics = h.triangleBarycentrics;
+          acceptedSBT = (Geom::SBTHeader *)(g.sbt + h.geomID * g.sbtEntrySize);
+          t1 = h.tMax;
+        }
+      }
       ::cuBQL::ray3f ray((const cuBQL::vec3f&)world.org,
                          (const cuBQL::vec3f&)world.dir,
                          t0,t1);
@@ -1293,13 +1358,20 @@ namespace BARNEY_NS {
           // triangles-only split kernel: the host selects it only for
           // worlds without user geometry
           return accepted.tMax;
-        } else if (mode == 1 || mode == 4 || mode == 5 || mode == 12) {
+        } else if (mode == 1 || mode == 4 || mode == 5 || mode == 12 || mode == 16
+                   || mode == 18) {
           // split trace: geometry-only intersection via compile-time
           // dispatch; the host only selects this kernel when every user
           // geometry in the world has a known kind. Only mode 5 includes
           // the (large) volume samplers.
+          // mode 16: AMR volumes only (host-checked), dispatched inline:
+          // no call to the all-kinds dispatcher, so the kernel keeps its
+          // own register count
+          // (mode 16 runs with SplitTraceDispatchAmr, whose intersectAll
+          // is the inline AMR program; selecting it by type keeps it out
+          // of the kernels where 'mode' is not constant-folded here)
           const bool known
-            = (mode == 5)
+            = (mode == 5 || mode == 16 || mode == 18)
             ? UserDispatch::intersectAll(header->kind,*this)
             : UserDispatch::intersect(header->kind,*this);
           if (!known)
@@ -1319,6 +1391,8 @@ namespace BARNEY_NS {
             return accepted.tMax;
         }
         rejectThisHit = false;
+        // (mode 16: opaque triangles, no cut plane -- host-checked -- and
+        // volumes never filter: nothing to filter, no call)
         if (mode == 4 || mode == 5) {
           // filtering split kernel: cut plane + coverage, inline, through
           // the renderer's compile-time hook (no shading, no calls)
@@ -1361,6 +1435,13 @@ namespace BARNEY_NS {
         (vec3f&)out_ray.direction = object.dir;
         out_bvh = {0,0,0,0};
         out_bvh.nodes = currentInstance->group.bvhNodes;
+#if BARNEY_TRI_TRAVERSE_V2
+        // m18: the triangles were traced by m3 already
+        if (mode == 18 && currentInstance->group.isTrianglesGroup) {
+          out_bvh.nodes = (cuBQL::bvh3f::Node *)tri::g_emptyBlas;
+          return;
+        }
+#endif
 #if BARNEY_TRI_TRAVERSE_V2 && BARNEY_GENERIC_TRAVERSE_V2
         // volume kernel only (m5, uncapped): in the register-capped
         // kernels m1/m12 the extra code alone costs 10-25% (spills)
@@ -1507,6 +1588,24 @@ namespace BARNEY_NS {
 #ifndef BARNEY_VOLUME_MIN_BLOCKS
 # define BARNEY_VOLUME_MIN_BLOCKS 0
 #endif
+/* AMR-volume kernel (m16): optional register cap (blocks of 256) */
+#ifndef BARNEY_AMR_MIN_BLOCKS
+# define BARNEY_AMR_MIN_BLOCKS 5
+#endif
+#if BARNEY_AMR_MIN_BLOCKS > 0
+# define RTC_CUDA_AMR_BOUNDS __launch_bounds__(256,BARNEY_AMR_MIN_BLOCKS)
+#else
+# define RTC_CUDA_AMR_BOUNDS
+#endif
+/* its resolve kernel (m17) */
+#ifndef BARNEY_AMR_RESOLVE_MIN_BLOCKS
+# define BARNEY_AMR_RESOLVE_MIN_BLOCKS 0
+#endif
+#if BARNEY_AMR_RESOLVE_MIN_BLOCKS > 0
+# define RTC_CUDA_AMR_RESOLVE_BOUNDS __launch_bounds__(BARNEY_RESOLVE_BLOCK,BARNEY_AMR_RESOLVE_MIN_BLOCKS)
+#else
+# define RTC_CUDA_AMR_RESOLVE_BOUNDS __launch_bounds__(BARNEY_RESOLVE_BLOCK)
+#endif
 #if BARNEY_FILTER_MIN_BLOCKS > 0
 # define RTC_CUDA_FILTER_BOUNDS __launch_bounds__(256,BARNEY_FILTER_MIN_BLOCKS)
 #else
@@ -1539,7 +1638,9 @@ namespace BARNEY_NS {
   {                                                             \
     RTC_TRI_SPILL_PRAGMA(M)                                     \
     ti.traceMode = M;                                           \
-    Class::run(ti);                                             \
+    BN_AMR_WORK_BEGIN(M)                                        \
+    Class::template runMode<M>(ti);                             \
+    BN_AMR_WORK_END(M)                                          \
   }
 #else
 # define RTC_CUDA_TRACEKERNEL_M(name,Class,M,BOUNDS)            \
@@ -1625,7 +1726,10 @@ namespace BARNEY_NS { namespace rtc { namespace tri {
   RTC_CUDA_TRACEKERNEL_M(name,Class,12,RTC_CUDA_TRAVERSE_BOUNDS_USER) \
   RTC_CUDA_TRACEKERNEL_M(name,Class,13,__launch_bounds__(rtc::tri::BLOCK)) \
   RTC_CUDA_RESOLVEKERNEL(name,Class)                            \
-  RTC_CUDA_TRACEKERNEL_M(name,Class,15,RTC_CUDA_RESOLVE_BOUNDS_USER)
+  RTC_CUDA_TRACEKERNEL_M(name,Class,15,RTC_CUDA_RESOLVE_BOUNDS_USER) \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,16,RTC_CUDA_AMR_BOUNDS)    \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,17,RTC_CUDA_AMR_RESOLVE_BOUNDS) \
+  RTC_CUDA_TRACEKERNEL_M(name,Class,18,RTC_CUDA_AMR_BOUNDS)
 
 /* Class::splitTraceMode(h_lpData) is a host function deciding, per
    launch: 0 = legacy kernel (m0); 1 = split pair m1 + m2; 3 = split pair
@@ -1664,6 +1768,21 @@ namespace BARNEY_NS { namespace rtc { namespace tri {
   }
 #else
 # define BN_TRAV_STATS_REPORT(device)
+#endif
+#if BARNEY_AMR_STATS
+# define BN_AMR_STATS_REPORT(device,n)                                  \
+  {                                                                     \
+    unsigned long long h[16];                                           \
+    cudaStreamSynchronize(device->stream);                              \
+    cudaMemcpyFromSymbol(h,::BARNEY_NS::rtc::g_amrStats,sizeof(h));     \
+    printf("AMRSTATS probemiss %llu accepts %llu slots %zu vtests %llu ddacells %llu levelsWithData %llu samples %llu levels %llu fast %llu multi %llu lookups %llu | work %llu balance %.3f busy %.3f\n", \
+           h[12],h[13],(size_t)(n),h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7],h[8], \
+           h[9] ? double(h[8])/h[9] : 0., h[11] ? double(h[10])/h[11] : 0.); \
+    memset(h,0,sizeof(h));                                              \
+    cudaMemcpyToSymbol(::BARNEY_NS::rtc::g_amrStats,h,sizeof(h));       \
+  }
+#else
+# define BN_AMR_STATS_REPORT(device,n)
 #endif
 #if BARNEY_TRAV_PATHDUMP
 # define BN_PATH_PREPARE()                                              \
@@ -1754,11 +1873,26 @@ namespace BARNEY_NS { namespace rtc { namespace tri {
           0,device->stream>>>(ti);                                      \
       else if (_split == 4)                                             \
         rtc_cuda_run_##name##_m4<<<_nb,_bs,0,device->stream>>>(ti);     \
+      else if (_split == 18) {                                          \
+        rtc_cuda_run_##name##_m3                                        \
+          <<<(unsigned)(n/rtc::tri::BLOCK),rtc::tri::BLOCK,             \
+          0,device->stream>>>(ti);                                      \
+        rtc_cuda_run_##name##_m18<<<_nb,_bs,0,device->stream>>>(ti);    \
+        BN_AMR_STATS_REPORT(device,n);                                  \
+      }                                                                 \
+      else if (_split == 16) {                                          \
+        rtc_cuda_run_##name##_m16<<<_nb,_bs,0,device->stream>>>(ti);    \
+        BN_AMR_STATS_REPORT(device,n);                                  \
+      }                                                                 \
       else if (_split == 5)                                             \
         rtc_cuda_run_##name##_m5<<<_nb,_bs,0,device->stream>>>(ti);     \
       else                                                              \
         rtc_cuda_run_##name##_m1<<<_nb,_bs,0,device->stream>>>(ti);     \
-      if (_split == 1 || _split == 12)                                  \
+      if (_split == 16 || _split == 18)                                 \
+        rtc_cuda_run_##name##_m17                                       \
+          <<<(unsigned)(n/BARNEY_RESOLVE_BLOCK),BARNEY_RESOLVE_BLOCK,   \
+          0,device->stream>>>(ti);                                      \
+      else if (_split == 1 || _split == 12)                             \
         rtc_cuda_run_##name##_m15                                       \
           <<<(unsigned)(n/BARNEY_RESOLVE_BLOCK),BARNEY_RESOLVE_BLOCK,   \
           0,device->stream>>>(ti);                                      \

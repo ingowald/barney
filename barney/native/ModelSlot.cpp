@@ -278,6 +278,23 @@ namespace BARNEY_NS {
       return true;
     }
 
+    bool ModelSlot::amrVolumesOnly() const
+    {
+      bool any = false;
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &volume : group->volumes) {
+          if (!volume) continue;
+          if (!volume->accel || !volume->accel->isAmr())
+            return false;
+          any = true;
+        }
+        for (auto &geom : group->geoms)
+          if (geom && !geom->isTriangleMesh()) return false;
+      }
+      return any;
+    }
+
     int ModelSlot::splitTraceMode(bool cutPlaneActive) const
     {
       bool userGeoms = false;

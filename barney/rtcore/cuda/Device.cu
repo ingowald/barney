@@ -24,6 +24,12 @@ namespace BARNEY_NS {
       return instances && instances->allWide;
     }
 
+    bool triangleBlasWide(Group *ig)
+    {
+      auto *instances = dynamic_cast<InstanceGroup *>(ig);
+      return instances && instances->triWide;
+    }
+
     rtc::AccelHandle getAccelHandle(Group *ig)
     { return ig->getDD(); }
     

@@ -100,6 +100,30 @@ namespace BARNEY_NS {
 #endif
     }
   
+    /*! index range of the cells with a non-zero majorant (float atomics:
+        exact for cell indices below 2^24) */
+    __rtc_global
+    void activeMCs(const rtc::ComputeInterface &ci,
+                   MajorantsGrid::DD grid,
+                   float *range)
+    {
+#if RTC_DEVICE_CODE
+      int ix = ci.getThreadIdx().x
+        +ci.getBlockIdx().x*ci.getBlockDim().x;
+      if (ix >= grid.dims.x*grid.dims.y*grid.dims.z) return;
+      if (!(grid.majorants[ix] > 0.f)) return;
+      const int x = ix % grid.dims.x;
+      const int y = (ix / grid.dims.x) % grid.dims.y;
+      const int z = ix / (grid.dims.x*grid.dims.y);
+      rtc::fatomicMin(&range[0],(float)x);
+      rtc::fatomicMin(&range[1],(float)y);
+      rtc::fatomicMin(&range[2],(float)z);
+      rtc::fatomicMax(&range[3],(float)x);
+      rtc::fatomicMax(&range[4],(float)y);
+      rtc::fatomicMax(&range[5],(float)z);
+#endif
+    }
+
     void MajorantsGrid::computeMajorants(Volume *volume)
     {
       if (dims != mcGrid->dims)
@@ -125,6 +149,27 @@ namespace BARNEY_NS {
       }
       for (auto device : *devices) 
         device->sync();
+      // active cell range (same on all devices: computed on the first)
+      {
+        auto device = (*devices)[0];
+        SetActiveGPU forDuration(device);
+        auto rtc = device->rtc;
+        float h[6] = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
+        float *d = (float *)rtc->allocMem(sizeof(h));
+        rtc->copy(d,h,sizeof(h));
+        __rtc_launch(rtc,activeMCs,nb,bs,getDD(device),d);
+        rtc->sync();
+        rtc->copy(h,d,sizeof(h));
+        rtc->sync();
+        rtc->freeMem(d);
+        const char *e = getenv("BARNEY_MC_ACTIVE");   // 0: whole grid (A/B)
+        if (e && atoi(e) == 0) { activeLo = vec3i(0); activeHi = dims - vec3i(1); }
+        else if (h[3] < h[0]) { activeLo = vec3i(0); activeHi = vec3i(-1); }
+        else {
+          activeLo = vec3i((int)h[0],(int)h[1],(int)h[2]);
+          activeHi = vec3i((int)h[3],(int)h[4],(int)h[5]);
+        }
+      }
     }
   
     /*! allocate memory for the given grid */
@@ -203,6 +248,8 @@ namespace BARNEY_NS {
       PLD *pld = getPLD(device);
       dd.majorants
         = (float *)pld->majorantsBuffer->getDD();
+      dd.activeLo = activeLo;
+      dd.activeHi = activeHi;
       return dd;
     }
 

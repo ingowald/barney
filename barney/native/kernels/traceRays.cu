@@ -95,6 +95,21 @@ namespace BARNEY_NS {
               if (base == 3 && model->allBlasWide(device)) dd.splitTrace = 9;
               else if (base == 1) dd.splitTrace = 12;
             }
+            // AMR volumes only (no other user geometry): the volume kernel
+            // with the AMR program inlined (16) instead of the all-kinds
+            // dispatcher call (m5: 254 regs, 2.2 KB stack)
+            if (dd.splitTrace == 5 && model->amrVolumesOnly()
+                && !cutPlaneActive && !model->needsCoverageFilter()
+                && !FromEnv::explicitlyDisabled("amrKernel"))
+              dd.splitTrace = 16;
+            // ... with triangles: trace them first in the lean wide kernel
+            // (m3, which skips the volume instances), then the volumes
+            // only, clipped to the recorded hit (18). In m16 the triangles
+            // went through the generic two-level walk under its 32-register
+            // cap (NASA sonic surface: 3.3 ms there vs ~1.4 ms in m3)
+            if (dd.splitTrace == 16 && model->triangleBlasWide(device)
+                && !FromEnv::explicitlyDisabled("amrTriFirst"))
+              dd.splitTrace = 18;
             // stochastic coverage in a triangles-only world: lean 4-wide
             // traversal with the triangle filter per candidate (13)
             if (dd.splitTrace == 4 && model->trianglesOnly()

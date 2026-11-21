@@ -59,6 +59,9 @@ namespace BARNEY_NS {
           opaque materials on user geometry (their coverage logic is not
           split yet). */
       int splitTraceMode(bool cutPlaneActive) const;
+      /*! every volume is block-structured AMR and there is no user
+          geometry (triangles allowed): the inline AMR kernel (mode 16) */
+      bool amrVolumesOnly() const;
       /*! some triangle mesh has a non-opaque material: the filtering
           kernels (modes 4/5) then run stochastic coverage, whose RNG
           advances with traversal order, so shadow rays must not stop at
@@ -80,6 +83,12 @@ namespace BARNEY_NS {
       {
         auto *pld = getPLD(device);
         return pld && pld->instanceGroup && rtc::allBlasWide(pld->instanceGroup);
+      }
+      /*! this slot's world has triangles, all in 4-wide BLASes */
+      bool triangleBlasWide(Device *device)
+      {
+        auto *pld = getPLD(device);
+        return pld && pld->instanceGroup && rtc::triangleBlasWide(pld->instanceGroup);
       }
 #endif
     

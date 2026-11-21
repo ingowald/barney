@@ -4,6 +4,10 @@
 
 #pragma once
 
+#ifndef BN_AMR_STAT
+# define BN_AMR_STAT(i,n)   /* counters: rtcore/cuda/TraceInterface.h */
+#endif
+
 #include "native/Object.h"
 #include "native/render/WholeWaveIntersectKernel.h"
 #include "native/volume/TransferFunction.h"
@@ -39,6 +43,9 @@ namespace BARNEY_NS {
       /*! true if the cuda backend's split trace kernels can intersect
           this accel's geometry (see native/render/SplitTraceDispatch.h) */
       virtual bool splitTraceCapable() const { return false; }
+      /*! block-structured AMR sampler: lets the host pick the AMR-only
+          volume kernel (split mode 16) */
+      virtual bool isAmr() const { return false; }
 
       const TransferFunction *getXF() const;
     
@@ -201,6 +208,7 @@ namespace BARNEY_NS {
 
           vec3f P = org+t*dir;
           sample = sfSampler.sampleAndMap(P,dbg);
+          BN_AMR_STAT(3,1);
           // if (dbg) printf("sample at t %f, P= %f %f %f -> %f %f %f : %f\n",
           //                 t,
           //                 P.x,P.y,P.z,

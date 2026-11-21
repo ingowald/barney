@@ -34,24 +34,27 @@ namespace BARNEY_NS {
                              MCGrid::DD               grid)
     {
 #if RTC_DEVICE_CODE
-      const int tid = ci.launchIndex().x;
-      if (tid >= field.numBlocks) return;
+      // one compute block per AMR block, its threads stride over the
+      // cells (a coarse cell's basis support spans ~12^3 macro cells:
+      // one thread per AMR block took 11 s for 338K blocks)
+      const int bid = ci.getBlockIdx().x;
+      if (bid >= field.numBlocks) return;
 
-      const Block block = Block::getFrom(field,tid);
+      const Block block = Block::getFrom(field,bid);
 
-      vec3i numCells = block.dims;
+      const vec3i numCells = block.dims;
+      const int n = numCells.x*numCells.y*numCells.z;
 
       const box3f worldBox = getBox(field.worldBounds);
-      for (int z=0;z<numCells.z;z++) {
-        for (int y=0;y<numCells.y;y++) {
-          for (int x=0;x<numCells.x;x++) {
-            const box3f cb3 = block.cellBounds({x,y,z});
-            const float scalar = block.getScalar({x,y,z});
-            const box4f cellBounds(vec4f(cb3.lower,scalar),
-                                   vec4f(cb3.upper,scalar));
-            rasterBox(grid,worldBox,cellBounds);
-          }
-        }
+      for (int i = ci.getThreadIdx().x; i < n; i += ci.getBlockDim().x) {
+        const int x = i % numCells.x;
+        const int y = (i / numCells.x) % numCells.y;
+        const int z = i / (numCells.x*numCells.y);
+        const box3f cb3 = block.cellBounds({x,y,z});
+        const float scalar = block.getScalar({x,y,z});
+        const box4f cellBounds(vec4f(cb3.lower,scalar),
+                               vec4f(cb3.upper,scalar));
+        rasterBox(grid,worldBox,cellBounds);
       }
 #endif
     }
@@ -94,7 +97,10 @@ namespace BARNEY_NS {
       // =============================================================================
     
       float maxWidth = reduce_max(getBox(worldBounds).size());
-      vec3i dims = 1+vec3i(getBox(worldBounds).size() * ((MC_GRID_SIZE-1) / maxWidth));
+      // BARNEY_AMR_MC_GRID: macro cells along the longest axis (default 512)
+      const char *mcEnv = getenv("BARNEY_AMR_MC_GRID");
+      const int mcGridSize = mcEnv ? std::max(16,atoi(mcEnv)) : (int)MC_GRID_SIZE;
+      vec3i dims = 1+vec3i(getBox(worldBounds).size() * ((mcGridSize-1) / maxWidth));
       // printf("#bn.amr: chosen macro-cell dims of (%i %i %i)\n",
       //        dims.x,
       //        dims.y,
@@ -108,7 +114,7 @@ namespace BARNEY_NS {
       for (auto device : *devices) {
         __rtc_launch(device->rtc,
                      BSField_rasterGrids,
-                     dru(numBlocks,1024),1024,
+                     numBlocks,128,
                      this->getDD(device),grid.getDD(device));
       }
     

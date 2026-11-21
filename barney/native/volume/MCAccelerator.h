@@ -4,6 +4,15 @@
 
 #pragma once
 
+/* BARNEY_VOL_FLAT: the split traverse pass runs DDA and Woodcock as one
+   loop (dda3Woodcock) so that lanes sample together */
+#ifndef BARNEY_VOL_FLAT
+# define BARNEY_VOL_FLAT 1
+#endif
+#ifndef BN_AMR_STAT
+# define BN_AMR_STAT(i,n)   /* counters: rtcore/cuda/TraceInterface.h */
+#endif
+
 #include "native/common/barney-common.h"
 #include "native/DeviceGroup.h"
 #include "native/volume/MCGrid.h"
@@ -18,6 +27,7 @@
 namespace BARNEY_NS {
   namespace native {
 
+    struct BlockStructuredCuBQLSampler;
     template<typename SFSampler>
     struct MCVolumeAccel : public VolumeAccel 
     {
@@ -78,6 +88,8 @@ namespace BARNEY_NS {
 #endif 
 
       bool splitTraceCapable() const override { return true; }
+      bool isAmr() const override
+      { return std::is_same<SFSampler,BlockStructuredCuBQLSampler>::value; }
     
       MajorantsGrid::SP majorantsGrid;
       const std::shared_ptr<SFSampler> sfSampler;
@@ -696,7 +708,15 @@ namespace BARNEY_NS {
         // evaluated there -- and shade it. No DDA, no random numbers: the
         // ray's seed was already advanced by the traverse pass.
         const float tHit = ti.getRayTmax();
+#if BARNEY_RTC_CUDA
+        const vec2f vs = ti.getTriangleBarycentrics();
+        const vec4f sample
+          = (vs.y == 1.f)
+          ? (isnan(vs.x) ? vec4f(0.f) : self.volume.xf.map(vs.x,dbg))
+          : self.volume.sampleAndMap(obj_org+tHit*obj_dir,dbg);
+#else
         const vec4f sample = self.volume.sampleAndMap(obj_org+tHit*obj_dir,dbg);
+#endif
         onCollision(tHit,sample);
         return;
       }
@@ -728,13 +748,51 @@ namespace BARNEY_NS {
       // current closest hit; clip to the traversal's own tMax instead
       const float rayClip
         = (VMODE == VOL_TRAVERSE) ? ti.getRayTmax() : ray.tMax;
-      dda3(dda_org,dda_dir,tRange.upper,
-           vec3ui(self.mcGrid.dims),
+      // only the cells that can be non-empty (majorant > 0)
+      if (self.mcGrid.activeHi.x < self.mcGrid.activeLo.x) return;
+      BN_AMR_STAT(0,1);
+#if BARNEY_VOL_FLAT
+      if constexpr (VMODE == VOL_TRAVERSE) {
+        // DDA + Woodcock as one loop (see dda3Woodcock); the collision is
+        // only reported here (with its scalar), shading is in the resolve
+        float lastF = 0.f;
+        const float tHit = dda3Woodcock
+          (dda_org,dda_dir,tRange.upper,
+           self.mcGrid.activeLo,self.mcGrid.activeHi+vec3i(1),rayClip,
+           [&](const vec3i &cellIdx) -> float {
+             BN_AMR_STAT(1,1);
+             return self.mcGrid.majorant(cellIdx);
+           },
+           [&](float majorant) -> float {
+             const float r = rng();
+             return - fastLog(1.f-r)/majorant;
+           },
+           [&](float t, float majorant) -> bool {
+             // = sampleAndMap, keeping the scalar
+             lastF = self.volume.sampleScalar(obj_org+t*obj_dir,dbg);
+             const vec4f sample = isnan(lastF) ? vec4f(0.f) : self.volume.xf.map(lastF,dbg);
+             BN_AMR_STAT(3,1);
+             const bool acc = sample.w >= rng()*majorant;
+             if (acc) BN_AMR_STAT(13,1);
+             return acc;
+           });
+        if (tHit >= 0.f) {
+          ti.reportIntersection(tHit, 0);
+#if BARNEY_RTC_CUDA
+          ti.setVolumeSample(lastF,true);
+#endif
+        }
+        return;
+      }
+#endif
+      dda3Range(dda_org,dda_dir,tRange.upper,
+           self.mcGrid.activeLo,self.mcGrid.activeHi+vec3i(1),
            [&](const vec3i &cellIdx, float t0, float t1) -> bool
            {
              const float majorant = self.mcGrid.majorant(cellIdx);
-                
+             BN_AMR_STAT(1,1);
              if (majorant == 0.f) return true;
+             BN_AMR_STAT(2,1);
                 
              vec4f   sample = 0.f;
              range1f tRange = {t0,min(t1,rayClip)};
@@ -755,6 +813,9 @@ namespace BARNEY_NS {
              if constexpr (VMODE == VOL_TRAVERSE) {
                // geometry only: report the collision, shade in resolve
                ti.reportIntersection(tRange.upper, 0);
+#if BARNEY_RTC_CUDA
+               ti.setVolumeSample(0.f,false);
+#endif
                return false;
              }
              onCollision(tRange.upper,sample);

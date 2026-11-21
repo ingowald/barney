@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include "scene.h"
+#include "nasa.h"
 #ifdef TCRT_MPI
 // data-parallel mode: each MPI rank owns a contiguous slice of the mesh
 // triangles (one barney data group per rank); rank 0 reports and writes.
@@ -48,7 +49,7 @@ int main(int argc, char **argv)
   const int tv = argc > 9 ? atoi(argv[9]) : 256;
   const char *outFile = argc > 10 ? argv[10] : nullptr;
 
-  // TCRT_SCENE: blobs (default) | spheres | mixed | alpha | tubes | zoo
+  // TCRT_SCENE: blobs (default) | spheres | mixed | alpha | tubes | zoo | nasa
   std::string sceneName = getenv("TCRT_SCENE") ? getenv("TCRT_SCENE") : "blobs";
   // "<scene>+cut": same scene with a renderer cut plane (x > -1 kept)
   const bool withCut = sceneName.size() > 4 && sceneName.substr(sceneName.size() - 4) == "+cut";
@@ -59,6 +60,8 @@ int main(int argc, char **argv)
   const int numSpheres = getenv("TCRT_SPHERES") ? atoi(getenv("TCRT_SPHERES")) : (isZoo ? 500000 : 2000000);
   const int numSticks = 300000; // per tube type (cylinder, cone, curve)
   const bool wantVolume = sceneName == "volume" || sceneName == "volmix";
+  // nasavol: capsule surface + the AMR Mach field (TCRT_NASA_AMR, perf/data/nasa_amr.py)
+  const bool nasaVol = sceneName == "nasavol";
   const bool wantMesh = sceneName != "spheres" && sceneName != "tubes" && sceneName != "volume";
   const bool wantSpheres = sceneName == "spheres" || sceneName == "mixed" || sceneName == "alphamix" || isZoo;
   const bool wantTubes = sceneName == "tubes" || isZoo;
@@ -76,6 +79,21 @@ int main(int argc, char **argv)
     ground.indices = {{0, 2, 1}, {0, 3, 2}};
     mesh.vertices.resize(nv);
     mesh.indices.resize(mesh.indices.size() - 2);
+  }
+  else if (nasaVol) {
+    const char *vtp = getenv("TCRT_NASA_VTP");
+    if (!vtp || !tcrt_scene::loadVtpTriangles(vtp, mesh)) { fprintf(stderr, "nasavol: set TCRT_NASA_VTP\n"); return 1; }
+    // optional: the isosurfaces too (surface + volume in one frame)
+    if (const char *tri = getenv("TCRT_NASA_TRI"); tri && *tri)
+      if (!tcrt_scene::loadTriSoup(tri, mesh, getenv("TCRT_NASA_MAXTRIS") ? strtoull(getenv("TCRT_NASA_MAXTRIS"), nullptr, 10) : 0)) return 1;
+  }
+  else if (sceneName == "nasa") {
+    // NASA LAVA capsule: surface (.vtp) + Mach isosurfaces from the AMR volume
+    // (perf/data/nasa_iso.py); TCRT_NASA_MAXTRIS keeps an even subset
+    const char *vtp = getenv("TCRT_NASA_VTP"), *tri = getenv("TCRT_NASA_TRI");
+    if (!vtp || !tri) { fprintf(stderr, "nasa scene: set TCRT_NASA_VTP and TCRT_NASA_TRI\n"); return 1; }
+    const size_t maxTris = getenv("TCRT_NASA_MAXTRIS") ? strtoull(getenv("TCRT_NASA_MAXTRIS"), nullptr, 10) : 0;
+    if (!tcrt_scene::loadVtpTriangles(vtp, mesh) || !tcrt_scene::loadTriSoup(tri, mesh, maxTris)) return 1;
   }
   else if (wantMesh) mesh = tcrt_scene::makeBlobs(gx, gy, tu, tv);
   else mesh = tcrt_scene::makeBlobs(1, 1, 4, 4); // keep the ground plane
@@ -97,6 +115,7 @@ int main(int argc, char **argv)
       }
   }
   auto cam = wantInstances ? tcrt_scene::defaultCamera(9, 9) : tcrt_scene::defaultCamera(gx, gy);
+  if (sceneName == "nasa" || nasaVol) cam = tcrt_scene::nasaCamera();
   // precision stress tests: TCRT_ZOOM pulls the camera back by F with a
   // correspondingly narrower FOV (same framing, rays from far away);
   // TCRT_OFFSET translates scene and camera to large coordinates
@@ -287,6 +306,32 @@ int main(int argc, char **argv)
     anari::setParameterArray1D(d, volume, "opacity", tfOpacity.data(), tfOpacity.size());
     anari::setParameter(d, volume, "valueRange", std::array<float, 2>{0.f, 1.f});
     anari::setParameter(d, volume, "unitDistance", 0.3f);
+    anari::commitParameters(d, volume);
+    anari::setParameterArray1D(d, world, "volume", &volume, 1);
+  }
+  tcrt_scene::AmrField amr;
+  if (nasaVol) {
+    const char *ap = getenv("TCRT_NASA_AMR");
+    if (!ap || !tcrt_scene::loadAmr(ap, amr)) { fprintf(stderr, "nasavol: set TCRT_NASA_AMR\n"); return 1; }
+    printf("AMR: %zu blocks, %zu cells\n", amr.blockLevel.size(), amr.data.size());
+    field = anari::newObject<anari::SpatialField>(d, "blockStructured");
+    anari::setParameterArray1D(d, field, "block.origin", amr.blockOrigin.data(), amr.blockOrigin.size());
+    anari::setParameterArray1D(d, field, "block.dimensions", amr.blockDims.data(), amr.blockDims.size());
+    anari::setParameterArray1D(d, field, "block.level", amr.blockLevel.data(), amr.blockLevel.size());
+    anari::setParameterArray1D(d, field, "data", amr.data.data(), amr.data.size());
+    anari::setParameter(d, field, "origin", float3{(float)amr.origin[0], (float)amr.origin[1], (float)amr.origin[2]});
+    const float dx0 = (float)amr.dx0;
+    anari::setParameter(d, field, "spacing", float3{dx0, dx0, dx0});
+    anari::commitParameters(d, field);
+    volume = anari::newObject<anari::Volume>(d, "transferFunction1D");
+    anari::setParameter(d, volume, "value", field);
+    // Mach 0.4..1.6: subsonic wake opaque-ish and blue, free stream (1.44) transparent
+    std::vector<float3> tfColor = {{0.15f, 0.3f, 0.9f}, {0.4f, 0.75f, 1.f}, {1.f, 1.f, 1.f}, {1.f, 0.6f, 0.2f}};
+    std::vector<float> tfOpacity = {0.8f, 0.6f, 0.35f, 0.15f, 0.05f, 0.f, 0.f, 0.f};
+    anari::setParameterArray1D(d, volume, "color", tfColor.data(), tfColor.size());
+    anari::setParameterArray1D(d, volume, "opacity", tfOpacity.data(), tfOpacity.size());
+    anari::setParameter(d, volume, "valueRange", std::array<float, 2>{0.4f, 1.6f});
+    anari::setParameter(d, volume, "unitDistance", 0.05f);
     anari::commitParameters(d, volume);
     anari::setParameterArray1D(d, world, "volume", &volume, 1);
   }

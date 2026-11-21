@@ -94,6 +94,8 @@ namespace BARNEY_NS {
     rtc::AccelHandle getAccelHandle(Group *ig);
     /*! instance group whose BLASes all have 4-wide BVHs (WideBVH.h) */
     bool allBlasWide(Group *ig);
+    /*! instance group with triangle BLASes, all of them 4-wide */
+    bool triangleBlasWide(Group *ig);
   }
 }
 

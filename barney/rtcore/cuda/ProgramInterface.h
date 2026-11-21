@@ -26,6 +26,12 @@ namespace BARNEY_NS {
       
       inline __device__ void reportIntersection(float t, int i) 
       { current.tMax = t; }
+      /*! split volume traverse: the scalar sampled at the reported
+          collision, kept in the (for volumes unused) barycentrics of the
+          hit record, so the resolve pass maps it instead of re-sampling
+          the field; y = 1 marks it valid */
+      inline __device__ void setVolumeSample(float f, bool valid)
+      { current.triangleBarycentrics = vec2f(f, valid ? 1.f : 0.f); }
 
       inline __device__ void *getPRD() const
       { return prd; }
