@@ -86,9 +86,12 @@ namespace BARNEY_NS {
       if (fb->accumID >= renderer->sampleLimit)
         return;
 
+      fb->finalizedEarly = false;
       renderTiles(renderer,model,camera,fb);
       finalizeTiles(fb);
-      fb->finalizeFrame();
+      if (!fb->finalizedEarly)
+        fb->finalizeFrame();
+      fb->finalizedEarly = false;
     }
 
     Context *LocalContext::create(/*! this is the NUMBER of different data

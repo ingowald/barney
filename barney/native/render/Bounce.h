@@ -7,6 +7,11 @@
 #include "native/render/Renderer.h"
 #include "native/render/World.h"
 
+/* 1: no Lambertian scatter() once the path had its diffuse bounce */
+#ifndef BARNEY_SHADE_SKIP_SCATTER
+# define BARNEY_SHADE_SKIP_SCATTER 1
+#endif
+
 namespace BARNEY_NS {
 namespace native {
 #if RTC_DEVICE_CODE
@@ -106,6 +111,10 @@ inline __rtc_device vec3f radianceFromEnv(
   return env.scale * vec3f(c.x, c.y, c.z);
 }
 
+/*! LAMBERT: the host guarantees every hit carries a Lambertian BSDF
+    (all materials AnariMatte, no volumes): the BSDF calls skip the type
+    switch, so the specialized shading kernel needs far fewer registers */
+template<bool LAMBERT = false>
 inline __rtc_device void bounce(const World::DD &world,
     const Renderer::DD &renderer,
     vec3f &fragment,
@@ -139,7 +148,7 @@ inline __rtc_device void bounce(const World::DD &world,
   const vec3f orientedGeometricNormal = front ? geometricNormal : -geometricNormal;
   const PackedBSDF bsdf = ray.getBSDF();
   const vec3f incoming = state.throughput;
-  fragment += incoming * bsdf.getEmission();
+  fragment += incoming * (LAMBERT ? vec3f(0.f) : bsdf.getEmission());
   ShadingInteraction interaction;
   interaction.P = ray.P;
   interaction.geometricNormal = orientedGeometricNormal;
@@ -150,7 +159,9 @@ inline __rtc_device void bounce(const World::DD &world,
   Random random(ray.rngSeed, std::bit_cast<uint32_t>(ray.tMax));
   Light::Sample light;
   if (sampleLights(light, world, renderer, interaction.P, random)) {
-    const EvalRes e = bsdf.evalProjected(interaction, light.direction);
+    const EvalRes e = LAMBERT
+      ? bsdf.data.lambertian.evalProjected(interaction, light.direction, false)
+      : bsdf.evalProjected(interaction, light.direction);
     const float probability =
         light.selectionProbability * (light.delta ? 1.f : light.pdf);
     if (probability > 0.f && reduce_max(e.value) > 0.f) {
@@ -173,8 +184,20 @@ inline __rtc_device void bounce(const World::DD &world,
   ray.tMax = -1.f;
   if (depth >= 10)
     return;
+#if BARNEY_SHADE_SKIP_SCATTER
+  /* a Lambertian scatter is DIFFUSE or invalid: either way no bounce ray
+     once the path has had its diffuse bounce (its draws from 'random'
+     are discarded, so the outputs are unchanged) */
+  if ((LAMBERT || bsdf.type == PackedBSDF::TYPE_Lambertian)
+      && state.numDiffuseBounces >= 1)
+    return;
+#endif
   ScatterResult s;
-  bsdf.scatter(s, interaction, random);
+  if (LAMBERT) {
+    s = {};
+    bsdf.data.lambertian.scatter(s, interaction, random, false);
+  } else
+    bsdf.scatter(s, interaction, random);
   if (!s.valid())
     return;
   const bool transmission = s.event == ScatterResult::TRANSMISSION;

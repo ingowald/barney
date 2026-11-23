@@ -2,6 +2,8 @@
 // CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cstdio>
+#include <cstdlib>
 #include "native/render/RayQueue.h"
 #include "native/Context.h"
 #include "native/FromEnv.h"
@@ -13,7 +15,8 @@ namespace BARNEY_NS {
       : device(device)
     {
       auto rtc = device->rtc;
-      h_numActive = (int*)rtc->allocHost(sizeof(int));
+      h_numActive = (int*)rtc->allocHost(4*sizeof(int));
+      h_numActive[0] = h_numActive[1] = 0;
 
       // resize(rayQueueSize);
     }
@@ -46,10 +49,20 @@ namespace BARNEY_NS {
   
     int RayQueue::readNumActive()
     {
+      issueReadNumActive();
+      return finishReadNumActive();
+    }
+
+    void RayQueue::issueReadNumActive()
+    {
       SetActiveGPU forDuration(device);
-      auto rtc = device->rtc;
-      rtc->copyAsync(h_numActive,_d_nextWritePos,sizeof(int));
-      rtc->sync();
+      device->rtc->copyAsync(h_numActive,_d_nextWritePos,sizeof(int));
+    }
+
+    int RayQueue::finishReadNumActive()
+    {
+      SetActiveGPU forDuration(device);
+      device->rtc->sync();
       numActive = *h_numActive;
       if (FromEnv::logQueues)
         printf("#bn: ## ray queue read numactive %i\n",numActive);
@@ -66,8 +79,10 @@ namespace BARNEY_NS {
     {
       SetActiveGPU forDuration(device);
       auto rtc = device->rtc;
+      /* stream-ordered before the kernel that appends; the host never
+         reads the counter here, so no sync */
       rtc->memsetAsync(_d_nextWritePos,0,sizeof(int));
-      rtc->sync();
+      counterIsZero = true;
     }
     
     void RayQueue::swapAfterGeneration()
@@ -98,9 +113,66 @@ namespace BARNEY_NS {
       std::swap(receiveAndShadeWriteQueue.hitIDs, traceAndShadeReadQueue.hitIDs);
     }
   
+#if BARNEY_W10_DEFER
+    SingleQueue RayQueue::w10Offset(const SingleQueue &q, int base)
+    {
+      SingleQueue o = q;
+      const size_t rs = q.raySplitCap ? (size_t)RAY_HOT_BYTES : sizeof(Ray);
+      o.rays   = (Ray *)((uint8_t *)q.rays + rs*(size_t)base);
+      o.states = q.states + base;
+      o.hitIDs = q.hitIDs ? q.hitIDs + base : nullptr;
+      return o;
+    }
+    void RayQueue::w10ApplyReadOfs()
+    {
+      if (w10ReadOfs) return;
+      w10Saved = traceAndShadeReadQueue;
+      traceAndShadeReadQueue = w10Offset(traceAndShadeReadQueue,w10Base);
+      w10ReadOfs = true;
+    }
+    bool RayQueue::W10Tuner::want(long long k)
+    {
+      if (k != key) { key = k; frame = 0; nDiff = 0; diff = 0.; choice = 1; }
+      eligible = true;
+      // frames 0 (on), 1 (off): warm-up, each mode's first frame pays
+      // first-touch costs (e.g. the trace scratch grows for the larger
+      // non-deferred gen-1 launch); 2: off, 3: on: measured; then the
+      // choice. The pair is re-measured every PERIOD frames (wraps to 2)
+      tried = (frame == 1 || frame == 2) ? 0 : frame == 3 ? 1 : choice;
+      return tried != 0;
+    }
+    void RayQueue::W10Tuner::observe(double seconds)
+    {
+      if (!eligible) return;
+      eligible = false;
+      if (frame == 2) tOff = seconds;
+      else if (frame == 3) {
+        const double d = seconds - tOff;
+        diff = nDiff ? 0.5*(diff + d) : d;
+        nDiff++;
+        choice = diff <= 0. ? 1 : 0;
+        static const bool log = getenv("BN_W10_LOG") != nullptr;
+        if (log)
+          printf("#bn w10 tuner: off %.3f ms on %.3f ms avg diff %.3f ms -> %s\n",
+                 tOff*1e3,seconds*1e3,diff*1e3,choice ? "defer" : "no defer");
+      }
+      if (++frame > PERIOD + 3) frame = 2;
+    }
+    void RayQueue::w10ClearReadOfs()
+    {
+      if (!w10ReadOfs) return;
+      traceAndShadeReadQueue = w10Saved;
+      w10ReadOfs = false;
+    }
+#endif
+
     void RayQueue::resize(int newSize)
     {
       if (newSize <= size) return;
+#if BARNEY_W10_DEFER
+      w10ClearReadOfs();
+      w10Phase = 0;
+#endif
     
       SetActiveGPU forDuration(device);
       auto rtc = device->rtc;
@@ -112,8 +184,16 @@ namespace BARNEY_NS {
       // if (receiveAndShadeWriteQueue)
       //   rtc->freeMem(receiveAndShadeWriteQueue);
 
+#if BARNEY_W10_DEFER
+      if (!_d_nextWritePos) {
+        _d_nextWritePos = (int*)rtc->allocMem(2*sizeof(int));
+        _d_deferPos = _d_nextWritePos + 1;
+        rtc->memsetAsync(_d_deferPos,0,sizeof(int));
+      }
+#else
       if (!_d_nextWritePos) 
         _d_nextWritePos = (int*)rtc->allocMem(sizeof(int)); 
+#endif
 
       // traceAndShadeReadQueue = (Ray*)rtc->allocMem(newSize*sizeof(Ray));
       // receiveAndShadeWriteQueue = (Ray*)rtc->allocMem(newSize*sizeof(Ray));

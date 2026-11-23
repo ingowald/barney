@@ -57,6 +57,65 @@ namespace BARNEY_NS {
 #endif
     static_assert(sizeof(WideNode4Q) == 64, "WideNode4Q must be 64 bytes");
 
+/* w4a: 64-byte quantized copy of the wide BVH, walked only by the m3
+   kernel (traverseWide4 without cut/filter); every other walk keeps the
+   128-byte WideNode4 array (same node indices, same refs). Chunk c (16 B)
+   of node i is stored at slot c ^ (i & 3) (bank swizzle):
+     c0: ref0 ref1 lo.x hi.x   c1: ref2 ref3 lo.y hi.y
+     c2: lo.z hi.z scale.x scale.y   c3: origin.xyz scale.z
+   (refs share chunks with plane words: a refs-only chunk was loaded
+   by ptxas only after the box test, a second load round trip)
+   lo/hi words hold one byte per child. scale = 2^(e+15), step = 2^e.
+   Decode (traversal): F = float(0x3F80 q<<8 00) = 1 + q*2^-15 (one
+   PRMT), t = F*R + C with R = scale*rcp, C = (origin-o)*rcp - R, i.e.
+   t = (origin + q*2^e - o)*rcp. Near/far plane per axis chosen once per
+   node by the ray's sign (no min/max slab ordering); empty slots are
+   lo=255 hi=0 on every axis (near > far: always a miss). */
+#ifndef BARNEY_W4A_QNODE
+/* p4a: off with BARNEY_WIDE_QUANT (the 128-byte WideNode4 is then the
+   64-byte WideNode4Q: the quantize / relayout code would misread it) */
+# define BARNEY_W4A_QNODE (BARNEY_WIDE_QUANT ? 0 : 1)
+#endif
+#if BARNEY_W4A_QNODE && BARNEY_WIDE_QUANT
+# error "BARNEY_W4A_QNODE needs BARNEY_WIDE_QUANT 0 (it quantizes the 128-byte WideNode4)"
+#endif
+/* QOFS 1: c3 holds origin' = origin - scale (rounded down), so the
+   traversal's C = (origin' - o)*rcp needs no subtraction of R (decode
+   coordinate = F*scale + origin', verified at build time).
+   Q256 1: the node is read as two 256-bit loads (c0c1 | c2c3), the
+   32-byte halves swapped by bit 1 of the node index (instead of four
+   128-bit loads, chunks swizzled by node & 3); 2 (default): two 256-bit
+   loads, no swizzle (one IMAD.WIDE, immediate offsets): measured faster
+   than both swizzles (4.2M 2.128 vs 2.161 / 2.153 ms) */
+#ifndef BARNEY_W4A_QOFS
+# define BARNEY_W4A_QOFS 1
+#endif
+/* QFINE 1 (needs QOFS): the grid step is ext/255 (any float) instead of
+   the next power of two: tighter boxes (R = scale*rcp is then rounded) */
+#ifndef BARNEY_W4A_QFINE
+# define BARNEY_W4A_QFINE 1
+#endif
+#ifndef BARNEY_W4A_Q256
+# define BARNEY_W4A_Q256 2
+#endif
+    /*! storage slot of 16-byte chunk c of quantized node i */
+#if defined(__CUDACC__)
+    inline __host__ __device__
+#else
+    inline
+#endif
+    uint32_t wideQSlot16(uint32_t c, uint32_t i)
+    {
+      // Q256 1: 32-byte halves swapped by bit 1 of the index (bit 0 is
+      // already the node's half of the 128-byte line); 2: not swizzled
+      return BARNEY_W4A_Q256 == 2 ? c
+        :    BARNEY_W4A_Q256      ? (c ^ (i & 2u)) : (c ^ (i & 3u));
+    }
+    struct alignas(64) WideNode4Q2 {
+      uint4 c[4];
+    };
+    static_assert(sizeof(WideNode4Q2) == 64, "WideNode4Q2 must be 64 bytes");
+
 /* bank-swizzled storage of WideNode4: the node is four 32-byte chunks
    (lo.xy | lo.z hi.x | hi.yz | ref pad), and chunk c of node i is stored
    at slot c ^ (i & 3). Without it every lane of a warp reads the same
@@ -133,6 +192,30 @@ namespace BARNEY_NS {
 # endif
       return c;
     }
+# if BARNEY_WIDE_SWZ == 1
+    /*! w2c (BARNEY_W2C_TIE): loadWide with the zero pad of the refs
+        chunk returned as zw = pad & (one word of every other load), an
+        exact +0 the caller adds to -o*rcp: every slab FFMA then depends
+        on all four 256-bit loads, so ptxas cannot sink the refs load
+        below the first FFMAs (a second load round trip per visit) */
+    __device__ __forceinline__
+    void loadWideTie(const WideNode4 *nodes, uint32_t idx,
+                     WideChildren &c, float &zw)
+    {
+      const uintptr_t base = (uintptr_t)(nodes + idx);
+      const uint32_t  s    = (idx & 3u) << 5;
+      float4 refs, pad;
+      ldg256((const float *)(base | (s ^ 0x00)),c.lx,c.ly);
+      ldg256((const float *)(base | (s ^ 0x20)),c.lz,c.hx);
+      ldg256((const float *)(base | (s ^ 0x40)),c.hy,c.hz);
+      ldg256((const float *)(base | (s ^ 0x60)),refs,pad);
+      c.rr = make_uint4(__float_as_uint(refs.x),__float_as_uint(refs.y),
+                        __float_as_uint(refs.z),__float_as_uint(refs.w));
+      zw = __uint_as_float(__float_as_uint(pad.x)
+                           & (__float_as_uint(c.lx.x) | __float_as_uint(c.lz.x)
+                              | __float_as_uint(c.hy.x)));
+    }
+# endif
     /*! loadWide with the slabs ordered by the ray's octant: lx/ly/lz get
         the near planes, hx/hy/hz the far ones. on{x,y,z} = byte offset of
         the near plane's float4 within the node (wideOctOffsets), so the

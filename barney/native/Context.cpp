@@ -2,6 +2,8 @@
 // CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "rtcore/cuda/W11bTL.h"
+#include <chrono>
 #include "native/Context.h"
 #include "native/DeviceGroup.h"
 #include "native/fb/FrameBuffer.h"
@@ -161,6 +163,10 @@ namespace BARNEY_NS {
 
       activeCutPlane = renderer->cutPlane;
 
+#if BARNEY_W10_DEFER
+      // w10 tuner (RayQueue::W10Tuner): this frame's duration
+      const auto w10T0 = std::chrono::steady_clock::now();
+#endif
       // iw - todo: add wave-front-merging here.
       for (int p=0;p<renderer->pathsPerPixel;p++) {
 
@@ -168,7 +174,8 @@ namespace BARNEY_NS {
           std::cout << "#################### RENDER ######################" << std::endl;
         if (FromEnv::logQueues) 
           std::cout << "==================== new pixel wave ======================" << std::endl;
-        generateRays(camera,renderer,fb);
+        generateRays(camera,renderer,fb,model);
+        w11bSpecGen = -1; w11bSpecIssued = -1; w11bPart = 0;
         for (int generation=0;true;generation++) {
           if (FromEnv::logQueues) 
             std::cout << "-------------------- new generation " << generation << " ----------------------" << std::endl;
@@ -176,21 +183,121 @@ namespace BARNEY_NS {
           bool needHitIDs = fb->needHitIDs() && (generation==0);
           currentGeneration = generation;
           uint32_t rngSeed = fb->accumID*16+generation;
+          // w11b SPEC: trace + shade of this generation already enqueued
+          const bool w11bDone = w11bSpecGen == generation;
+          w11bSpecGen = -1;
+          if (!w11bDone)
           traceRaysGlobally(model,rngSeed,needHitIDs);
+          /* w11b SPEC: after this generation's end of shade is enqueued
+             (before the count wait), enqueue the next generation's trace
+             and shade sized from the previous frame's count; the kernels
+             exit if the true count does not fit (checked below) */
+          auto w11bSpec = [&]() {
+            const int g1 = generation+1;
+            if (!w11bSpecOn() || !kernelOnlyFrame() || devices->size() != 1
+                || g1 >= 8 || w11bPred[g1] <= 0
+                || (int)renderer->pathsPerPixel != 1)
+              return;
+            for (auto device : *devices) {
+#if BARNEY_W10_DEFER
+              if (device->rayQueue->w10Phase != 0) return;
+#endif
+              if (!w11bCanSpec(device,g1)) return;
+            }
+            /* (test knob BN_W11B_SPECDIV=d: size the launch for 1/d of
+               the prediction, i.e. always too small: exercises the
+               fallback relaunch) */
+            static const int specDiv = []() {
+              const char *e = getenv("BN_W11B_SPECDIV");
+              return e ? std::max(1,atoi(e)) : 1; }();
+            const int p = w11bPred[g1] / specDiv;
+            const int N = specDiv > 1 ? (p & ~255)
+              : ((p + p/128 + 4096) + 255) & ~255;
+            if (N <= 0) return;
+            for (auto device : *devices) device->rayQueue->numActive = N;
+            currentGeneration = g1;
+            traceRaysGlobally(model,fb->accumID*16+g1,false);
+            w11bPart = 1;
+            shadeRaysLocally(renderer, model, camera, fb, g1,
+                             fb->accumID*16+g1);
+            w11bPart = 0;
+            currentGeneration = generation;
+            w11bSpecIssued = g1; w11bSpecN = N;
+          };
+          w11bPart = w11bDone ? 2 : 0;
 
-          shadeRaysLocally(renderer, model, camera, fb, generation, rngSeed);
+#ifndef BARNEY_SPEC_FINALIZE
+# define BARNEY_SPEC_FINALIZE 0
+#endif
+          /* (off by default: no measurable gain once the count wait is a
+             poll, see perf-out/host/LOG.md) predicted last generation of
+             the frame's last wave: enqueue the frame finalize (linearize)
+             behind shading, before the count readback, so the host waits
+             once instead of twice. On a mispredict LocalContext::render
+             finalizes again (the linearize only reads the accumulation
+             tiles). */
+          /* w11b SPEC: with the speculative generations the host no
+             longer waits between generations, so the finalize after the
+             last count wait was the frame's last idle gap: speculate it
+             too (BN_W11B_SPEC=0 restores BARNEY_SPEC_FINALIZE) */
+          const bool specFinalize
+            =  (BARNEY_SPEC_FINALIZE || (BARNEY_W11B_SPEC && w11bSpecOn()))
+            && p == renderer->pathsPerPixel-1
+            && generation+1 == lastFrameGenerations
+            && canFinalizeEarly() && fb->gatherIsStreamOrdered();
+          if (specFinalize)
+            shadeRaysLocally(renderer, model, camera, fb, generation, rngSeed,
+                             [&]() {
+                               ++fb->accumID;
+                               fb->finalizeFrame();
+                               --fb->accumID;
+                               fb->finalizedEarly = true;
+                             });
+          else
+            shadeRaysLocally(renderer, model, camera, fb, generation, rngSeed,
+                             w11bSpec);
+          w11bPart = 0;
 
           const int numActiveGlobally = numRaysActiveGlobally();
+          if (generation+1 < 8) {
+            // w11b SPEC: confirm the speculative launch (it fits) or not
+            // (its kernels exited: launch again with the exact count)
+            if (w11bSpecIssued == generation+1 && numActiveGlobally > 0
+                && numActiveGlobally <= w11bSpecN)
+              w11bSpecGen = generation+1;
+            w11bSpecIssued = -1;
+            w11bPred[generation+1] = numActiveGlobally;
+          }
           if (FromEnv::logQueues)
             printf("#generation %i num active %s after bounce\n",
                    generation,prettyNumber(numActiveGlobally).c_str());
-          if (numActiveGlobally > 0)
+          bool w10Pending = false;
+#if BARNEY_W10_DEFER
+          // deferred gen-0 shadow rays still to be traced (generation 1
+          // may have no bounce rays at all)
+          for (auto device : *devices)
+            w10Pending |= device->rayQueue->w10Phase == 1;
+#endif
+          if (numActiveGlobally > 0 || w10Pending) {
+            fb->finalizedEarly = false;
             continue;
-    
+          }
+          lastFrameGenerations = generation+1;
           break;
         }
         ++ fb->accumID;
       }
+#if BARNEY_W11B_TL
+      w11b::tlFrameDone();
+#endif
+#if BARNEY_W10_DEFER
+      {
+        const double dt = std::chrono::duration<double>
+          (std::chrono::steady_clock::now() - w10T0).count();
+        for (auto device : *devices)
+          device->rayQueue->w10Tune.observe(dt);
+      }
+#endif
     }
 
     
@@ -229,6 +336,11 @@ namespace BARNEY_NS {
       int upperBoundOnNumRays
         = maxTilesOnAnyGPU
         * /* max two rays per pixel*/2
+#if BARNEY_W10_DEFER
+        /* w10: gen-0 shadow rays parked behind the camera rays, gen-2
+           queue (<= 3 per pixel) behind them (RayQueue.h) */
+        * 2
+#endif
         * BARNEY_NS::native::pixelsPerTile;
       for (auto device : *devices) {
         assert(device->rayQueue);

@@ -3,6 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "native/ModelSlot.h"
+#include <set>
+#include <typeindex>
+#include <typeinfo>
+#include "native/material/AnariMatte.h"
 #include "native/GlobalModel.h"
 #include "native/common/Data.h"
 #include "native/common/Texture.h"
@@ -51,6 +55,7 @@ namespace BARNEY_NS {
           throw std::runtime_error("invalid instance transform: requires a finite inverse");
       instances.groups.resize(numUserInstances);
       instances.xfms.resize(numUserInstances);
+      cachedNumUserGeomTypes = -1; // w9d: recount on next use
       for (int i=0;i<numUserInstances;i++) {
         auto g = groups[i];
         instances.groups[i]
@@ -219,6 +224,7 @@ namespace BARNEY_NS {
 
     void ModelSlot::build()
     {
+      cachedNumUserGeomTypes = -1; // w9d: groups may have new geometry
       // Keep light extraction identical to transform-only updates.
       updateWorldLightsFromInstances();
   
@@ -293,6 +299,54 @@ namespace BARNEY_NS {
           if (geom && !geom->isTriangleMesh()) return false;
       }
       return any;
+    }
+
+    bool ModelSlot::allMatte() const
+    {
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &volume : group->volumes) if (volume) return false;
+        for (auto &geom : group->geoms) {
+          if (!geom) continue;
+          auto material = geom->getMaterial();
+          if (!material || !dynamic_cast<AnariMatte *>(material.get()))
+            return false;
+        }
+      }
+      return true;
+    }
+
+    bool ModelSlot::leanResolveOnly() const
+    {
+      if (!trianglesOnly()) return false;
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &geom : group->geoms) {
+          if (!geom) continue;
+          auto material = geom->getMaterial();
+          auto matte = material
+            ? dynamic_cast<AnariMatte *>(material.get()) : nullptr;
+          if (!matte || matte->color.type != PossiblyMappedParameter::VALUE
+              || geom->hasNormalAttribute())
+            return false;
+        }
+      }
+      return true;
+    }
+
+    int ModelSlot::numUserGeomTypes() const
+    {
+      if (cachedNumUserGeomTypes >= 0) return cachedNumUserGeomTypes;
+      std::set<std::type_index> types;
+      for (auto &group : instances.groups) {
+        if (!group) continue;
+        for (auto &geom : group->geoms) {
+          if (!geom || geom->isTriangleMesh()) continue;
+          types.insert(std::type_index(typeid(*geom)));
+        }
+      }
+      cachedNumUserGeomTypes = (int)types.size();
+      return cachedNumUserGeomTypes;
     }
 
     int ModelSlot::splitTraceMode(bool cutPlaneActive) const

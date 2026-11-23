@@ -14,23 +14,51 @@ namespace BARNEY_NS {
 
 #define NEW_RNG 1
 
+    /*! compact queue layout for fused frames, see the RAY_HOT_* notes
+        below. 1: 64-B hot ray records; 2: 32-B hot ray records, the
+        ray's rngSeed travels in PathState::splitRng */
+#ifndef BARNEY_RAY_SPLIT
+# define BARNEY_RAY_SPLIT 2
+#endif
+
 #ifndef BARNEY_FAST_NORMALIZE
 # define BARNEY_FAST_NORMALIZE 1
 #endif
-/* 160-byte rays moved with 32-byte accesses (cuda backend; round 26) */
+/* 160-byte rays moved with 32-byte accesses (cuda backend; round 26).
+   up_m6: applies to the full-Ray queue I/O m6 still has (generateRays
+   and the fused shade in non-split frames: per-lane 32-B sector stores
+   instead of m6's 144-B shared-memory staging, which needs 144-B rays;
+   the generic shade; setHit). The split layout's 32-B hot records
+   (BARNEY_RAY_SPLIT) are unaffected. BARNEY_RAY32=0 restores m6's 144-B
+   Ray and its staged paths exactly (pass it to the C++ and the CUDA
+   flags: host code allocates the queues with sizeof(Ray)).
+   up7: default 0 (m6's 144-B Ray). up_m6 vs up_m6_r144 and up7 vs
+   up7_r32 measured 144 B equal or faster on every scene (blobs,
+   instances, mixed, alpha, spheres): the hot frames are fused split
+   frames that never move a full Ray. -DBARNEY_RAY32=1 (C++ and CUDA
+   flags) gives upstream's 160-B rays. */
 #ifndef BARNEY_RAY32
-# define BARNEY_RAY32 BARNEY_RTC_CUDA
+# define BARNEY_RAY32 0
 #endif
     struct PathState {
       // HDR lighting and path weights must not be limited to half range.
       vec3f    throughput;
       int32_t  pixelID;
       float    misWeight;
+#if BARNEY_RAY_SPLIT >= 2
+      int16_t  numDiffuseBounces;
+      int16_t  numVolumeBounces;
+      /*! split layout 2: the ray's rngSeed (queue entries only; also
+          pads to 32 bytes: queue entries move as two 16-byte vectors) */
+      uint64_t splitRng = 0;
+#else
       int      numDiffuseBounces;
       int      numVolumeBounces;
       /*! pad to 32 bytes: queue entries move as two 16-byte vectors */
       int32_t  pad_ = 0;
+#endif
     };
+    static_assert(sizeof(PathState) == 32, "PathState is two 16-B vectors");
 
     struct RayOnly {
       vec3f    org;
@@ -208,6 +236,82 @@ namespace BARNEY_NS {
       memcpy(&v,tmp,sizeof(T));
       return v;
     }
+#endif
+    /*! BARNEY_RAY_SPLIT: compact queue layout for fused (deferred-resolve)
+        frames. The queue buffer (capacity C rays, C*144 B) then holds
+        - hot records, 64 B each at [0, 64*C): the Ray's bytes [0,64)
+          (org, dir, tMax, rngSeed, P, normals), with the flag uint16
+          (Ray byte 64) moved into the pad at [28,30). Trace reads only
+          [0,32) (one sector); every ray is written as one whole 64-B
+          block, so there are no partial-block DRAM writes.
+        - the camera rays' miss colors, 16 B each at [64*C, 80*C):
+          written by generateRays, read by gen-0 shading only.
+        Nothing else of the ray is live in the fused path (the hit tail
+        is recomputed from the hit record), so shadow and bounce rays
+        are 64 B instead of 144 B. BARNEY_RAY_SPLIT=2: 32-B hot records
+        (org, dir, tMax, flags: exactly what trace reads; P/normals are
+        dead) and the rngSeed in PathState::splitRng (the state's former
+        pad; the bounce counters become int16). Enabled per frame by the host
+        (SingleQueue::raySplitCap != 0) only when every generation uses
+        the fused resolve+shade kernel. */
+    enum { RAY_HOT_BYTES = BARNEY_RAY_SPLIT >= 2 ? 32 : 64,
+           RAY_HOT_CHUNKS = RAY_HOT_BYTES/16, RAY_FLAGS_OFS = 64 };
+    /* (up_m6: the split layout only uses bytes [0,96) of the Ray and
+       RAY_HOT_BYTES + 16 B per slot of the C-ray buffer, so it holds for
+       both the 144-B and the RAY32 160-B Ray) */
+    static_assert(sizeof(Ray) == (BARNEY_RAY32 ? 160 : 144) && offsetof(Ray,org) == 0
+                  && offsetof(Ray,dir) == 12 && offsetof(Ray,tMax) == 24
+                  && offsetof(Ray,rngSeed) == 32 && offsetof(Ray,P) == 40
+                  && offsetof(Ray,geometricNormal) + 6 == RAY_FLAGS_OFS
+                  && offsetof(Ray,hitBSDF) == RAY_FLAGS_OFS + 4,
+                  "split ray layout: hot = Ray[0,64), flags uint16 at 64, "
+                  "pad at [28,32), missColor at 68");
+#if RTC_DEVICE_CODE
+    /*! the Ray's bytes [0,RAY_HOT_BYTES) as chunks with the flags in
+        [28,30) */
+    __rtc_device __forceinline__ void rayToHot(const Ray &r, uint4 (&h)[RAY_HOT_CHUNKS])
+    {
+      memcpy(h,&r,RAY_HOT_BYTES);
+      uint16_t f;
+      memcpy(&f,(const uint8_t *)&r + RAY_FLAGS_OFS,2);
+      h[1].w = (uint32_t)f;
+    }
+    /*! the isShadowRay bit of a flag word (as stored in the Ray) */
+    __rtc_device __forceinline__ bool rayFlagsShadow(uint32_t f)
+    {
+      Ray r;
+      const uint16_t f16 = (uint16_t)f;
+      memcpy((uint8_t *)&r + RAY_FLAGS_OFS,&f16,2);
+      return r.isShadowRay;
+    }
+    /*! BARNEY_RAY_V8 (split layout 2, sm_100): a 32-B hot record (or a
+        PathState) as ONE 256-bit access: full sector per lane and per
+        instruction instead of two half-sector 16-B accesses */
+#ifndef BARNEY_RAY_V8
+# define BARNEY_RAY_V8 0
+#endif
+#if BARNEY_RAY_V8 && BARNEY_RTC_CUDA
+    __rtc_device __forceinline__ void ld256(const void *p, uint4 &a, uint4 &b)
+    {
+      asm volatile("ld.global.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                   : "=r"(a.x),"=r"(a.y),"=r"(a.z),"=r"(a.w),
+                     "=r"(b.x),"=r"(b.y),"=r"(b.z),"=r"(b.w)
+                   : "l"(p));
+    }
+    __rtc_device __forceinline__ void st256(void *p, const uint4 &a, const uint4 &b)
+    {
+      asm volatile("st.global.v8.b32 [%0], {%1,%2,%3,%4,%5,%6,%7,%8};"
+                   :: "l"(p),"r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),
+                      "r"(b.x),"r"(b.y),"r"(b.z),"r"(b.w)
+                   : "memory");
+    }
+#endif
+    __rtc_device __forceinline__ uint4 *rayHotPtr(Ray *rays, int i)
+    { return (uint4 *)__builtin_assume_aligned(rays,16) + RAY_HOT_CHUNKS*(size_t)i; }
+    __rtc_device __forceinline__ float4 *rayMissColors(Ray *rays, int cap)
+    { return (float4 *)((uint8_t *)rays + (size_t)RAY_HOT_BYTES*cap); }
+#endif
+#if RTC_DEVICE_CODE
     /*! queue append with one atomic per warp (lane order kept) */
     __rtc_device __forceinline__ int warpAppend(int *counter)
     {

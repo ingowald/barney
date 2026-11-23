@@ -7,6 +7,7 @@
 #include "native/Object.h"
 #include <set>
 #include <mutex>
+#include <functional>
 #include "native/WorkerTopo.h"
 
 #define BN_TRACK_LEAKS(a) /* nothing */
@@ -22,6 +23,8 @@ namespace BARNEY_NS {
     struct Group;
     struct FrameBuffer;
     struct GlobalModel;
+    struct ModelSlot;
+    struct OptixGlobals;
     struct Camera;
     struct Renderer;
     struct Geometry;
@@ -75,6 +78,17 @@ namespace BARNEY_NS {
 
     struct GlobalTraceImpl;
 
+#ifndef BARNEY_W11B_SPEC
+# define BARNEY_W11B_SPEC 1
+#endif
+    /*! w11b: speculative next-generation launches (env BN_W11B_SPEC=0 off) */
+    inline bool w11bSpecOn()
+    {
+      static const int on = []() {
+        const char *e = getenv("BN_W11B_SPEC");
+        return e ? atoi(e) : BARNEY_W11B_SPEC; }();
+      return on != 0;
+    }
     struct Context
     {
       Context(const std::vector<DataGroupDescriptor> &dataGroupsOnThisContext,
@@ -160,8 +174,28 @@ namespace BARNEY_NS {
       /*! generate a new wave-front of rays */
       void generateRays(Camera *camera,
                         Renderer *renderer,
-                        FrameBuffer *fb);
+                        FrameBuffer *fb,
+                        GlobalModel *model = nullptr);
     
+      /*! one local device, one data slot: the frame runs on one stream
+          with no copy-engine ops (count via mapped memory, launch
+          params written by the end-of-shade kernel) */
+      bool kernelOnlyFrame() const;
+      /*! fill the trace launch params of 'generation' for this device
+          (the body of traceRaysLocally) */
+      void makeTraceLP(OptixGlobals &dd,
+                       ModelSlot *model, Device *device,
+                       int generation, bool needHitIDs);
+
+      /*! build the launch params of 'generation' (read queue as it is
+          now) into device->rayQueue->preparedLP and mark them prepared;
+          the caller puts them on the device (generateRays block 0 or
+          the end-of-shade kernel) */
+      const OptixGlobals &prepareTraceLP(GlobalModel *model, Device *device,
+                                         int generation, bool needHitIDs);
+      static int    traceLPNumRaysOffset();
+      static size_t traceLPSize();
+
       /*! have each *local* GPU trace its current wave-front of rays */
       void traceRaysLocally(GlobalModel *model,
                             uint32_t rngSeed,
@@ -179,7 +213,11 @@ namespace BARNEY_NS {
                             Camera      *camera,
                             FrameBuffer *fb,
                             int generation,
-                            uint32_t rngSeed);
+                            uint32_t rngSeed,
+                            /*! enqueued after the count copies, before
+                                the host waits for them (may be empty) */
+                            const std::function<void()> &beforeCountWait
+                            = std::function<void()>());
       void finalizeTiles(FrameBuffer *fb);
     
       void renderTiles(Renderer *renderer,
@@ -244,6 +282,23 @@ namespace BARNEY_NS {
       /*! path generation (bounce) of the rays currently being traced;
           0 = camera rays (coherent) */
       int currentGeneration = 0;
+      /*! generations the previous frame needed (0 = unknown); used to
+          predict the last generation for the speculative finalize */
+      int lastFrameGenerations = 0;
+      /*! w11b SPEC (BARNEY_W11B_SPEC): the trace and shade of generation
+          g+1 are enqueued before the host has read g+1's ray count,
+          sized from the previous frame's count (w11bPred), so the GPU
+          does not idle while the host polls the count. w11bPart: 0 =
+          shadeRaysLocally does everything, 1 = only the shade launch
+          (speculative), 2 = only the end of shade + count wait (the shade
+          was launched speculatively and the launch was big enough) */
+      bool w11bCanSpec(Device *device, int gen);
+      int w11bPart = 0;
+      int w11bPred[8] = {0,0,0,0,0,0,0,0};
+      int w11bSpecGen = -1, w11bSpecIssued = -1, w11bSpecN = 0;
+      /*! whether renderTiles may enqueue FrameBuffer::finalizeFrame
+          before the last count readback (LocalContext, one device) */
+      virtual bool canFinalizeEarly() const { return false; }
 
       // ------------------------------------------------------------------
       // object reference handling
@@ -274,6 +329,10 @@ namespace BARNEY_NS {
       virtual void traceRays(GlobalModel *model,
                              uint32_t rngSeed,
                              bool needHitIDs) = 0;
+      /*! whether Context::traceRaysLocally must wait for the trace
+          kernels before returning (rays are sent/copied right after);
+          false lets shading queue behind the trace on the stream */
+      virtual bool needsSyncAfterLocalTrace() const { return true; }
       // virtual int maxRaysWeCanHandle() = 0;
     
       Context *const context;

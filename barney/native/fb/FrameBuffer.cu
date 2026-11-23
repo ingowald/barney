@@ -221,8 +221,10 @@ namespace BARNEY_NS {
 
     void FrameBuffer::finalizeFrame()
     {
-      // make sure all devices are done with rendering
-      context->syncCheckAll();
+      // make sure all devices are done with rendering (one local device:
+      // the gather kernels queue behind shading on the same stream)
+      if (!gatherIsStreamOrdered())
+        context->syncCheckAll();
       
       Device *device = getDenoiserDevice();
       SetActiveGPU forDuration(device);

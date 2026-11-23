@@ -14,31 +14,39 @@
 #include "native/render/Renderer.h"
 #include "native/fb/FrameBuffer.h"
 #include "native/FromEnv.h"
+#include "native/render/OptixGlobals.h"
+#include "native/GlobalModel.h"
+#include "native/ModelSlot.h"
+#include "native/render/CameraRay.h"
+#if BARNEY_RTC_CUDA
+# include "rtcore/cuda/W11cWorld.h"
+#endif
+
+/* 1: fixed queue slots (launch slot * 1024 + warp * 32 + lane) instead
+   of a per-warp atomic append, 4 blocks of 256 threads per tile (several
+   blocks per SM), and the 144-B rays written through shared memory as
+   full, coalesced 16-B chunks: every 32-B sector that holds a live ray
+   byte is written completely (no L2 partial-sector fills), the two
+   sectors per ray pair that hold only hit data are skipped. HitIDs only
+   when the frame buffer needs them. Queue order: tile launch order, one
+   compact pixel block per warp (BARNEY_GEN_WARP_SHAPE). */
+#ifndef BARNEY_GEN_FIXED
+# define BARNEY_GEN_FIXED 1
+#endif
+#if !BARNEY_RTC_CUDA || !BARNEY_VEC_QUEUE
+# undef BARNEY_GEN_FIXED
+# define BARNEY_GEN_FIXED 0
+#endif
 
 namespace BARNEY_NS {
   namespace native {
+    /*! threads per block of _generateRays */
+    enum { GEN_BLOCK = BARNEY_GEN_FIXED ? 256 : pixelsPerTile };
     /*! generates a new wave-front of rays, to be written to
       'rayQueue[]', at (atomically incrementable) positoin
       *d_count. This kernel operates on *tiles* (not complete frames);
       the list of tiles to generate rays for is passed in 'tileDescs';
       there will be one cuda block per tile */
-#if RTC_DEVICE_CODE
-    inline __rtc_device
-    vec3f uvToWorld(const affine3f &toWorld,
-                    float f_x,
-                    float f_y) 
-    {
-      const float phi   = TWO_PI * f_x;
-      const float theta = ONE_PI * f_y;
-      
-      vec3f dir;
-      dir.z = cosf(theta);
-      dir.x = cosf(phi)*sinf(theta);
-      dir.y = sinf(phi)*sinf(theta);
-      
-      return xfmVector(toWorld,dir);
-    }
-#endif
 
     __rtc_global
     void _generateRays(const rtc::ComputeInterface &rt,
@@ -64,17 +72,43 @@ namespace BARNEY_NS {
                        TileDesc *tileDescs,
                        bool enablePerRayDebug,
                        /*! block -> tile slot (Morton order); may be null */
-                       const int *tileLaunchOrder
+                       const int *tileLaunchOrder,
+                       /*! write the HitIDs (only read when the frame
+                           buffer has ID/motion channels) */
+                       bool writeHitIDs,
+                       /*! kernel-only frame: gen-0 trace launch params,
+                           written to d_lp by block 0 (null: none) */
+                       uint4 *d_lp,
+                       TraceLPBlob lp,
+                       int lpChunks
                        )
 #if !RTC_DEVICE_CODE
     ;
 #else
     {
+#if BARNEY_RTC_CUDA && defined(__CUDA_ARCH__) && defined(BARNEY_W11B_GPDL) && BARNEY_W11B_GPDL
+      /* w11b GPDL (off by default: 4.2M +0.3%, 125M +0.8%): the gen-0 trace (m3 / m3q, launched as a programmatic
+         dependent) may become resident now; it waits for this grid's
+         completion (griddepcontrol.wait) before reading anything */
+      asm volatile("griddepcontrol.launch_dependents;");
+#endif
       // ------------------------------------------------------------------
+      if (d_lp && rt.getBlockIdx().x == 0 && rt.getThreadIdx().x < lpChunks)
+        d_lp[rt.getThreadIdx().x]
+          = ((const uint4 *)lp.w)[rt.getThreadIdx().x];
+#if BARNEY_GEN_FIXED
+      // 4 blocks of 256 threads per tile
+      const int tileSlot = rt.getBlockIdx().x >> 2;
+      int tileID   = tileLaunchOrder
+        ? tileLaunchOrder[tileSlot]
+        : tileSlot;
+      int lPixelID = (rt.getBlockIdx().x & 3) * GEN_BLOCK + rt.getThreadIdx().x;
+#else
       int tileID   = tileLaunchOrder
         ? tileLaunchOrder[rt.getBlockIdx().x]
         : rt.getBlockIdx().x;
       int lPixelID = rt.getThreadIdx().x;
+#endif
 
       // if (tileID == 0 && lPixelID == 0)
       //   printf("pixel 0/0, accum %i\n",accumID);
@@ -86,146 +120,33 @@ namespace BARNEY_NS {
       // Pixels, seeds and pixelIDs are unchanged; only queue order is.
       static_assert(tileSize == 32, "8x4 warp blocks assume 32x32 tiles");
       const int warpInTile = lPixelID / 32, laneInWarp = lPixelID % 32;
-      const int lx = (warpInTile % 4) * 8 + (laneInWarp % 8);
-      const int ly = (warpInTile / 4) * 4 + (laneInWarp / 8);
+      int lx, ly;
+      genSlotPixel(lPixelID,lx,ly);
       vec2i tileOffset = tileDescs[tileID].lower;
       int ix = lx + tileOffset.x;
       int iy = ly + tileOffset.y;
 
       Ray ray;
       PathState state;
-      state.misWeight = 0.f;
       state.pixelID = tileID * (tileSize*tileSize) + ly*tileSize + lx;
-      Random rand(unsigned(ix+fbSize.x*accumID),
-                  unsigned(iy+fbSize.y*accumID));
-      ray.rngSeed.seed(ix+accumID*fbSize.x,iy);
-
-      float pixel_u = ((accumID == 0) ? .5f : rand());
-      float pixel_v = ((accumID == 0) ? .5f : rand());
-      const float pixelNDC_u = ((ix+pixel_u)/float(fbSize.x));
-      const float pixelNDC_v = ((iy+pixel_v)/float(fbSize.y));
-      const float image_u
-        = remapImageRegionCoordinate(camera.imageRegion.x,
-                                     camera.imageRegion.z,
-                                     pixelNDC_u);
-      const float image_v
-        = remapImageRegionCoordinate(camera.imageRegion.y,
-                                     camera.imageRegion.w,
-                                     pixelNDC_v);
-      float aspect = fbSize.x / float(fbSize.y);
-      if (camera.type == Camera::PERSPECTIVE) {
-        auto &perspective = camera.perspective;
-        ray.org  = perspective.lens_00;
-        vec3f ray_dir
-          = perspective.dir_00
-          + (1.f*aspect*(image_u - .5f)) * perspective.dir_du
-          + (1.f*(image_v - .5f)) * perspective.dir_dv;
-      
-        if (perspective.apertureRadius > 0.f) {
-          vec3f lens_du = normalize(perspective.dir_du);
-          vec3f lens_dv = normalize(perspective.dir_dv);
-          vec3f lensNormal  = cross(lens_du,lens_dv);
-
-          vec3f D = normalize(ray_dir);
-          vec3f pointOnImagePlane
-            = D * (perspective.focusDistance / fabsf(dot(D,lensNormal)));
-          float lu, lv;
-          if (accumID == 0) {
-            lu = lv = 0.f;
-          } else {
-            while (true) {
-              lu = 2.f*rand()-1.f;
-              lv = 2.f*rand()-1.f;
-              float f = lu*lu+lv*lv;
-              if (f > 1.f) continue;
-              break;
-            }
-          }
-          vec3f lensOffset
-            = (perspective.apertureRadius * lu) * lens_du
-            + (perspective.apertureRadius * lv) * lens_dv;
-          ray.org += lensOffset;
-          ray_dir = normalize(pointOnImagePlane - lensOffset);
-        } else {
-          ray_dir = normalize(ray_dir);
-        }
-        ray.dir = ray_dir;
-        ray.org += camera.perspective.nearClip * ray_dir;
-      } else if (camera.type == Camera::ORTHOGRAPHIC) {
-        auto &orthographic = camera.orthographic;
-        ray.dir = normalize(orthographic.dir);
-        ray.org
-          = orthographic.org_00
-          + ((image_u-.5f)*orthographic.aspect*orthographic.height)
-          * orthographic.org_du
-          + ((image_v-.5f)*orthographic.height)
-          * orthographic.org_dv;
-      } else if (camera.type == Camera::OMNIDIRECTIONAL) {
-        auto &omni = camera.omni;
-        ray.org
-          = omni.toWorld.p;
-        ray.dir =
-          uvToWorld(omni.toWorld,image_u,image_v);
-       }
-      
-      ray._dbg        = 0;
-      ray.crosshair   = 0;
+      makeCameraRay<BARNEY_GEN_FIXED>(camera,renderer.cutPlane,&renderer,
+                                      accumID,fbSize,ix,iy,ray,state);
 #ifdef NDEBUG
       // debug prints and crosshairs always off
 #else
       if (enablePerRayDebug) {
         int dbg_target_x = fbSize.x/2;
         int dbg_target_y = fbSize.y/2;
-        
+
         bool crossHair_x = (ix == dbg_target_x);
         bool crossHair_y = (iy == dbg_target_y);
-        
+
         ray._dbg
           = (crossHair_x && crossHair_y);
         ray.crosshair
           = (crossHair_x || crossHair_y);
       }
 #endif
-
-
-      ray.clearHit();
-      ray.isShadowRay = false;
-      ray.isInMedium  = false;
-      ray.tMax        = 1e30f;
-      // Apply cutting plane (disabled if w < -1e28f)
-      if (renderer.cutPlane.w > -1e28f) {
-        vec3f N = vec3f(renderer.cutPlane.x,
-                        renderer.cutPlane.y,
-                        renderer.cutPlane.z);
-        float d_plane  = renderer.cutPlane.w;
-        float dist_org = dot(N, ray.org) + d_plane;
-        float denom    = dot(N, ray.dir);
-        if (dist_org >= 0.f) {
-          // camera on visible side: clip where ray exits the half-space
-          if (denom < 0.f) {
-            float t_cut  = -dist_org / denom;
-            ray.tMax = min(ray.tMax, t_cut);
-          }
-        } else {
-          // camera on invisible side: advance origin to where ray enters
-          // the visible half-space, so interior geometry is reachable
-          if (denom > 0.f) {
-            float t_entry = -dist_org / denom;
-            ray.org += t_entry * ray.dir;
-            // ray now starts on the plane; tMax stays 1e30f
-          } else {
-            ray.tMax = 0.f; // ray never enters visible side: show nothing
-          }
-        }
-      }
-      // ray.rngSeed     = rand.next;//state;
-      state.numDiffuseBounces = 0;
-#if BARNEY_USE_MULTI_SCATTERING
-      state.numVolumeBounces = 0;
-#endif
-      if (0 && ray.dbg())
-        printf("-------------------------------------------------------\n");
-             
       if (1 && ray.dbg())
         printf("======================\nspawned %f %f %f dir %f %f %f\n",
                ray.org.x,
@@ -234,32 +155,100 @@ namespace BARNEY_NS {
                (float)ray.dir.x,
                (float)ray.dir.y,
                (float)ray.dir.z);
-
-      const float t = (iy+.5f)/float(fbSize.y);
-      // for *primary* rays we pre-initialize basecolor to a background
-      // color; this way the shaderays function doesn't have to reverse
-      // engineer pixel pos etc
-      
-      vec4f bgColor
-        = (renderer.bgColor.w >= 0.f)
-        ? renderer.bgColor
-        : ((1.0f - t)*vec4f(0.9f, 0.9f, 0.9f,1.f)
-           + t *      vec4f(0.15f, 0.25f, .8f,1.f));
-      if (renderer.bgTexture) {
-        float bg_u = ((ix + pixel_u+.5f) / float(fbSize.x-1.f));
-        float bg_v = ((iy + pixel_v+.5f) / float(fbSize.y-1.f));
-        vec4f v = rtc::tex2D<vec4f>(renderer.bgTexture, bg_u, bg_v);
-        bgColor = v;
+#if BARNEY_GEN_FIXED
+      {
+        static_assert(sizeof(Ray) == (BARNEY_RAY32 ? 160 : 144)
+                      && sizeof(PathState) == 32,
+                      "chunk layout assumes 144-B (RAY32: 160-B) rays, 32-B states");
+        /* stage rows of 9 chunks: the 144-B rays below, or the split
+           hot records (RAY_HOT_CHUNKS <= 9 per ray) */
+        constexpr int RC = 9;
+        __shared__ uint4 stage[GEN_BLOCK/32][RC*32];
+        const int lane = laneInWarp;
+        uint4 *wb = stage[threadIdx.x >> 5];
+        const int warpBase = tileSlot * pixelsPerTile + warpInTile * 32;
+#if BARNEY_RAY_SPLIT
+        if (rayQueue.raySplitCap) {
+          /* split layout (Ray.h): the warp's 32 hot records are one
+             contiguous block, stored as consecutive 16-B chunks
+             through the stage (chunk c of ray r at c*32 + (r ^ c*SW):
+             conflict-free both ways); the miss color goes to its own
+             array */
+          constexpr int CH = RAY_HOT_CHUNKS, SW = 8/CH;
+          uint4 h[CH];
+          rayToHot(ray,h);
+#pragma unroll
+          for (int i = 0; i < CH; i++)
+            wb[i*32 + (lane ^ (i*SW))] = h[i];
+          __syncwarp();
+          uint4 *dst = rayHotPtr(rayQueue.rays,warpBase);
+#pragma unroll
+          for (int k = 0; k < CH; k++) {
+            const int idx = k*32 + lane;
+            const int r = idx / CH, c = idx % CH;
+            dst[idx] = wb[c*32 + (r ^ (c*SW))];
+          }
+#if BARNEY_RAY_SPLIT >= 2
+          memcpy(&state.splitRng,&ray.rngSeed,sizeof(state.splitRng));
+#endif
+#if !(BARNEY_SHADE_CAMVIRT && BARNEY_RAY_SPLIT >= 2)
+          /* (CAMVIRT: gen-0 shading recomputes the state and the miss
+             color from the slot, CameraRay.h) */
+          float4 mc;
+          memcpy(&mc,&ray.missColor,sizeof(mc));
+          rayMissColors(rayQueue.rays,rayQueue.raySplitCap)[warpBase + lane] = mc;
+          storeVec(rayQueue.states + warpBase + lane,state);
+#else
+          /* p6: except the seed, when m13's filter advances it in the
+             state (the shade then reads it back) */
+          if (rayQueue.splitRngLive)
+            storeVec(rayQueue.states + warpBase + lane,state);
+#endif
+          if (writeHitIDs)
+            storeVec(rayQueue.hitIDs + warpBase + lane,
+                     HitIDs{BARNEY_INF,-1,-1,-1});
+          return;
+        }
+#endif
+#if BARNEY_RAY32
+        {
+          /* RAY32 (up_m6): rays are 160 B = five whole 32-B sectors, so a
+             lane's own 32-B stores never write a partial sector and the
+             stage is not needed. Only the live sectors [0,96): org, dir,
+             tMax | rngSeed, P, normals | flags, missColor; [96,160) holds
+             only hit data (written by the resolve), as the 144-B path
+             below skips it */
+          uint4 tmp[6];
+          memcpy(tmp,&ray,sizeof(tmp));
+          uint4 *dst = (uint4 *)(rayQueue.rays + warpBase + lane);
+#pragma unroll
+          for (int i = 0; i < 6; i += 2) st32(dst + i,tmp[i],tmp[i+1]);
+        }
+#else
+        uint4 tmp[RC];
+        memcpy(tmp,&ray,sizeof(Ray));
+        // lane-major staging: (lane*9+i) mod 8 differs across the 8 lanes
+        // of a 128-B phase, so no bank conflicts
+#pragma unroll
+        for (int i = 0; i < RC; i++) wb[lane*RC+i] = tmp[i];
+        __syncwarp();
+        uint4 *dst = (uint4 *)(rayQueue.rays + warpBase);
+#pragma unroll
+        for (int k = 0; k < RC; k++) {
+          const int idx = k*32 + lane;
+          const int r = idx / RC, c = idx - r*RC;
+          // ray pair = 9 sectors; [96,128) of the even ray and [112,144)
+          // of the odd ray hold only hit data (written by the resolve)
+          const bool dead = (r & 1) ? (c >= 7) : (c == 6 || c == 7);
+          if (!dead) dst[idx] = wb[idx];
+        }
+#endif
+        storeVec(rayQueue.states + warpBase + lane,state);
+        if (writeHitIDs)
+          storeVec(rayQueue.hitIDs + warpBase + lane,
+                   HitIDs{BARNEY_INF,-1,-1,-1});
       }
-      (vec4f&)ray.missColor = bgColor;
-      if (1 && ray.dbg()) printf("== spawn ray has bg tex %p bg color %f %f %f %f\n",
-                               (void*)renderer.bgTexture,
-                               bgColor.x,
-                               bgColor.y,
-                               bgColor.z,
-                               bgColor.w);
-      state.throughput = 1.f;
-#if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
+#elif BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE
       const int pos = warpAppend(d_count);
       storeVec(rayQueue.rays+pos,ray);
       storeVec(rayQueue.states+pos,state);
@@ -276,8 +265,10 @@ namespace BARNEY_NS {
   
     void Context::generateRays(Camera *camera,
                                Renderer *renderer,
-                               FrameBuffer *fb)
+                               FrameBuffer *fb,
+                               GlobalModel *model)
     {
+      const bool konly = model && kernelOnlyFrame();
       auto getPerRayDebug = [&]()
       {
         const char *fromEnv = getenv("BARNEY_DBG_RENDER");
@@ -294,45 +285,119 @@ namespace BARNEY_NS {
       for (auto device : *devices) {
         SetActiveGPU forDuration(device);
         TiledFB *devFB = fb->getFor(device);
-        device->rayQueue->resetWriteQueue();
+        RayQueue *rq = device->rayQueue;
+#if BARNEY_W10_DEFER
+        // (normally already restored by the gen-2 shade)
+        rq->w10ClearReadOfs();
+        rq->w10Phase = 0;
+#endif
+#if !BARNEY_GEN_FIXED
+        // fixed slots need no counter; shading resets it before use
+        rq->resetWriteQueue();
+        rq->counterIsZero = false;
+#endif
+        // every thread of every launched tile appends exactly one ray, so
+        // the count is known on the host: no sync, no readback (the trace
+        // launch queues behind generateRays on the stream)
+#if BARNEY_RAY_SPLIT && BARNEY_GEN_FIXED && BARNEY_SHADE_FUSED
+        /* split queue layout (Ray.h) only when every generation of this
+           frame traces with a split kernel and shades with the fused
+           resolve+shade kernel (the only readers that know the layout):
+           the gen-0 trace params decide it (later generations differ
+           only in modes 3 <-> 6, both fused) */
+        {
+          bool split = false;
+          static const bool noSplit = FromEnv::explicitlyDisabled("raySplit");
+          OptixGlobals dd;
+          if (model && devices->size() == 1 && !noSplit) {
+            makeTraceLP(dd,model->modelSlots[0].get(),device,0,
+                        fb->needHitIDs());
+            split = dd.deferResolve && dd.accel != 0;
+          }
+          const int cap = split ? rq->size : 0;
+          rq->receiveAndShadeWriteQueue.raySplitCap = cap;
+          rq->traceAndShadeReadQueue.raySplitCap = cap;
+          /* p6: m13's coverage filter reads and advances the rngSeed,
+             which split layout 2 keeps in PathState::splitRng (all
+             generations trace with m13 then: same world) */
+          const int rngLive = split && dd.splitTrace == 13 ? 1 : 0;
+          rq->receiveAndShadeWriteQueue.splitRngLive = rngLive;
+          rq->traceAndShadeReadQueue.splitRngLive = rngLive;
+        }
+#endif
+        const SingleQueue target = rq->receiveAndShadeWriteQueue;
+        rq->swapAfterGeneration();
+        rq->numActive = devFB->numActiveTilesThisGPU*pixelsPerTile;
+        if (FromEnv::logQueues)
+          printf("#bn: ## ray queue generated %i\n",rq->numActive);
+        // gen-0 trace launch params: written by generateRays' block 0
+        TraceLPBlob lpBlob{};
+        uint4 *d_lp = nullptr;
+        if (konly) {
+          prepareTraceLP(model,device,0,fb->needHitIDs());
+          memcpy(&lpBlob,rq->preparedLP,sizeof(lpBlob));
+          d_lp = (uint4 *)device->traceRays->d_lpData;
+        }
 
         if (FromEnv::logQueues) {
           std::stringstream ss;
           ss  << "#bn(" << myRank() << "): ## ray queue op GENERATE "
-              << device->rayQueue->receiveAndShadeWriteQueue.rays
-              << " + " << device->rayQueue->receiveAndShadeWriteQueue.states
+              << target.rays
+              << " + " << target.states
               << std::endl;
           std::cout << ss.str();
         }
         
+#if BARNEY_RTC_CUDA && BARNEY_W11C
+        {
+          /* w11c: the camera wave for the gen-0 ray raster (traceRays.cu).
+             Pinhole perspective, fixed queue slots, one device, every
+             tile of the frame on it */
+          rtc::w11c::Frame &f = rtc::w11c::frame(device->rtc);
+          const vec2i nt = divRoundUp(fb->renderPixels,vec2i(tileSize));
+          f.valid = BARNEY_GEN_FIXED && BARNEY_GEN_WARP_SHAPE == 1
+            && devices->size() == 1
+            && cameraDD.type == Camera::PERSPECTIVE
+            && !(cameraDD.perspective.apertureRadius > 0.f)
+            && devFB->numActiveTilesThisGPU == nt.x*nt.y;
+          const auto &p = cameraDD.perspective;
+          for (int k=0;k<3;k++) {
+            f.lens[k]  = (&p.lens_00.x)[k];
+            f.dir00[k] = (&p.dir_00.x)[k];
+            f.du[k]    = (&p.dir_du.x)[k];
+            f.dv[k]    = (&p.dir_dv.x)[k];
+          }
+          for (int k=0;k<4;k++) f.region[k] = (&cameraDD.imageRegion.x)[k];
+          f.fbW = fb->renderPixels.x; f.fbH = fb->renderPixels.y;
+          f.tileDescs = (const int2 *)devFB->tileDescs;
+          f.tileLaunchOrder = devFB->tileLaunchOrder;
+          f.numTiles = devFB->numActiveTilesThisGPU;
+        }
+#endif
         __rtc_launch(//device
                      device->rtc,
                      //kernel
                      _generateRays,
                      // launch config
-                     devFB->numActiveTilesThisGPU,pixelsPerTile,
+                     devFB->numActiveTilesThisGPU*(pixelsPerTile/GEN_BLOCK),
+                     GEN_BLOCK,
                      // args
                      cameraDD,
                      renderer->getDD(device),
                      accumID,
                      fb->renderPixels,
-                     device->rayQueue->_d_nextWritePos,
-                     device->rayQueue->receiveAndShadeWriteQueue,
+                     rq->_d_nextWritePos,
+                     target,
                      devFB->tileDescs,
                      enablePerRayDebug,
-                     devFB->tileLaunchOrder
+                     devFB->tileLaunchOrder,
+                     fb->needHitIDs(),
+                     d_lp,
+                     lpBlob,
+                     (int)divRoundUp(traceLPSize(),(size_t)16)
                      );
       }
-      // ------------------------------------------------------------------
-      // wait for all GPUs' completion
-      // ------------------------------------------------------------------
-      for (auto device : *devices) {
-        SetActiveGPU forDuration(device);
-        device->rtc->sync();
-        device->rayQueue->swapAfterGeneration();
-        device->rayQueue->numActive = device->rayQueue->readNumActive();
-  }
-}
+    }
 
 
   }

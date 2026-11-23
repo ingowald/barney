@@ -9,6 +9,7 @@
 #include <bit>
 #include "native/geometry/Triangles.h"
 #include "native/render/SplitTraceKinds.h"
+#include "rtcore/cuda/W8Locality.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -93,9 +94,25 @@ namespace BARNEY_NS {
           const float cc = CONST_COVERAGE ? constantCoverage(mat) : -1.f;
           if (CONST_COVERAGE && cc >= 0.f) {
             if (cc < 1.f) {
-              const vec3i tri = self.indices[primID];
-              const vec3f osP = (1.f-u-v)*self.vertices[tri.x]
-                + u*self.vertices[tri.y] + v*self.vertices[tri.z];
+              vec3f osP;
+#if BARNEY_RTC_CUDA && BARNEY_W8_SOUPHIT && BARNEY_W8_FILTERIDS
+              if (ti.debugValue) {
+                // w8: vertices from the soup slot the traversal just
+                // tested (TraceInterface::debugValue, set by the m13
+                // filter; v0 + e1 == v1 whenever v1 - v0 was exact)
+                const float4 *st = (const float4 *)(uintptr_t)ti.debugValue;
+                const float4 A = st[0], B = st[1], C = st[2];
+                const vec3f v0(A.x,A.y,A.z);
+                const vec3f v1 = v0 + vec3f(B.x,B.y,B.z);
+                const vec3f v2 = v0 + vec3f(C.x,C.y,C.z);
+                osP = (1.f-u-v)*v0 + u*v1 + v*v2;
+              } else
+#endif
+              {
+                const vec3i tri = self.indices[primID];
+                osP = (1.f-u-v)*self.vertices[tri.x]
+                  + u*self.vertices[tri.y] + v*self.vertices[tri.z];
+              }
               ray.rngSeed.next(std::bit_cast<uint32_t>(osP.x));
               ray.rngSeed.next(std::bit_cast<uint32_t>(osP.y));
               ray.rngSeed.next(std::bit_cast<uint32_t>(osP.z));

@@ -50,6 +50,11 @@ namespace BARNEY_NS {
       void writeAuxChannel(void *stagingArea,
                            BNFrameBufferChannel channel) override;
       void writeMotionChannel(void *stagingArea) override;
+      bool gatherIsStreamOrdered() const override
+      {
+        return devices->size() == 1
+          && context->deviceWeNeedToCopyToForFBMap == nullptr;
+      }
 
       struct {
         /*! _all_ tile descriptors across all GPUs - either all GPUs in

@@ -9,8 +9,57 @@
 #include <algorithm>
 #include <vector>
 
+/* 1: sRGB 8-bit encode with one fast __powf plus a correction against a
+   per-device table of the exact quantization thresholds (computed on the
+   device from linear_to_srgb itself), instead of three full-precision
+   powf per pixel: same bytes as make_8bit(linear_to_srgb(x)) wherever
+   that is monotone in x */
+#ifndef BARNEY_FAST_SRGB
+# define BARNEY_FAST_SRGB 1
+#endif
+#if !BARNEY_RTC_CUDA
+# undef BARNEY_FAST_SRGB
+# define BARNEY_FAST_SRGB 0
+#endif
+
 namespace BARNEY_NS { 
   namespace native {
+
+#if BARNEY_FAST_SRGB
+    /*! thr[k] = smallest float x with make_8bit(linear_to_srgb(x)) >= k */
+    __global__ void initSrgbThresholdsKernel(float *thr)
+    {
+#if RTC_DEVICE_CODE
+      const int k = threadIdx.x;
+      if (k == 0) { thr[0] = -INFINITY; return; }
+      if (k > 255) return;
+      // q is non-decreasing in x on [0,1]; bisect on the float bits
+      uint32_t lo = 0u, hi = 0x3f800000u; // q(0) = 0 < k <= q(1) = 255
+      while (hi - lo > 1u) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if ((int)make_8bit(linear_to_srgb(__uint_as_float(mid))) >= k)
+          hi = mid;
+        else
+          lo = mid;
+      }
+      thr[k] = __uint_as_float(hi);
+#endif
+    }
+
+#if RTC_DEVICE_CODE
+    inline __device__ uint32_t srgb8(float x, const float *__restrict__ thr)
+    {
+      const float s = (x <= 0.0031308f)
+        ? 12.92f * x
+        : 1.055f * __powf(x, 1.f/2.4f) - 0.055f;
+      int q = min(255,max(0,int(s*256.f)));
+      // the estimate is within one step of the exact value
+      if (q < 255 && x >= __ldg(thr+q+1)) q++;
+      else if (q > 0 && x < __ldg(thr+q)) q--;
+      return (uint32_t)q;
+    }
+#endif
+#endif
 
     __rtc_global
     void linearizeColorAndNormalKernel(rtc::ComputeInterface ci,
@@ -20,7 +69,8 @@ namespace BARNEY_NS {
                                        float      accumScale,
                                        TileDesc  *descs,
                                        AccumTile *tiles,
-                                       vec2i      numPixels)
+                                       vec2i      numPixels,
+                                       const float *srgbThr)
     {
 #if RTC_DEVICE_CODE
       int tileIdx = ci.getBlockIdx().x;
@@ -44,6 +94,15 @@ namespace BARNEY_NS {
       } else if (colorFormat == BN_UFIXED8_RGBA) {
         ((uint32_t*)out_rgba)[idx] = make_rgba(color);
       } else if (colorFormat == BN_UFIXED8_RGBA_SRGB)  {
+#if BARNEY_FAST_SRGB
+        if (srgbThr) {
+          ((uint32_t*)out_rgba)[idx]
+            = (srgb8(color.x,srgbThr) << 0)
+            + (srgb8(color.y,srgbThr) << 8)
+            + (srgb8(color.z,srgbThr) << 16)
+            + (make_8bit(color.w) << 24);
+        } else
+#endif
         ((uint32_t*)out_rgba)[idx] = make_rgba(linear_to_srgb(color));
       } else
         // unsupported type!?
@@ -110,6 +169,17 @@ namespace BARNEY_NS {
                                           float  accumScale)
     {
       SetActiveGPU forDuration(appDevice?appDevice:device);
+      Device *linDev = appDevice?appDevice:device;
+      const float *srgbThr = nullptr;
+#if BARNEY_FAST_SRGB
+      if (colorFormat == BN_UFIXED8_RGBA_SRGB) {
+        if (!d_srgbThr) {
+          d_srgbThr = (float *)linDev->rtc->allocMem(256*sizeof(float));
+          initSrgbThresholdsKernel<<<1,256,0,linDev->rtc->stream>>>(d_srgbThr);
+        }
+        srgbThr = d_srgbThr;
+      }
+#endif
       if (appDevice) {
         appDevice->rtc->copyAsync(appAccumTiles,accumTiles,
                                   numActiveTilesThisGPU*sizeof(*appAccumTiles));
@@ -128,7 +198,8 @@ namespace BARNEY_NS {
                    accumScale,
                    appDevice?appTileDescs:tileDescs,
                    appDevice?appAccumTiles:accumTiles,
-                   numPixels);
+                   numPixels,
+                   srgbThr);
     }
 
 
@@ -266,6 +337,11 @@ namespace BARNEY_NS {
   
     void TiledFB::free()
     {
+      if (d_srgbThr) {
+        Device *linDev = appDevice?appDevice:device;
+        SetActiveGPU forDuration(linDev);
+        freeAndSetNull(linDev,d_srgbThr);
+      }
       SetActiveGPU forDuration(device);
       freeAndSetNull(device,tileDescs);
       freeAndSetNull(device,tileLaunchOrder);

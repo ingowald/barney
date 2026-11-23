@@ -39,6 +39,9 @@ namespace BARNEY_NS {
                              int numGPUs,
                              const int *gpuIDs);
     
+      bool canFinalizeEarly() const override
+      { return devices->size() == 1 && perLDG.size() == 1; }
+
       /*! pretty-printer for printf-debugging */
       std::string toString() const override
       { return "LocalFB{}"; }

@@ -46,7 +46,7 @@ namespace BARNEY_NS {
         /*! tensor-core trace (split mode 6); zero unless built */
         ClusterBLAS clusters;
         /*! triangle groups, in BVH prim order: [3*primIdx+0] = v0,
-            [+1] = v1-v0, [+2] = v2-v0 (object space, w unused); null if
+            [+1] = v1-v0, [+2] = v2-v0 (object space; w8: v0.w = geomID, e1.w = primID, e2.w = 0, see W8Locality.h); null if
             not built */
         const float4 *triV;
         /*! 4-wide BVH over the same leaves (WideNode4, see
@@ -55,6 +55,11 @@ namespace BARNEY_NS {
         /*! TMA tensor map (CUtensorMap, device memory) over wide4 as a
             [nodes x 32 uint32] tensor; null unless BARNEY_TRI_ASYNC_TMA */
         const void *wide4Tmap;
+#if BARNEY_W4A_QNODE
+        /*! w4a: 64-byte quantized copy of wide4 (WideNode4Q2, same
+            indices), walked by m3 */
+        const void *wide4q;
+#endif
         /*! treelet traversal (BARNEY_TRI_TREELET): wide4 is laid out as
             the top region (nodes [0,tlTopCount), subtrees of more than T
             nodes) followed by the bottom subtrees, each contiguous;
@@ -62,6 +67,9 @@ namespace BARNEY_NS {
             (~0u otherwise). Null/0 unless built. */
         const uint32_t *tlSubOf;
         uint32_t tlTopCount;
+        /*! w8 (W8Locality.h): the group has one geometry, so every
+            prim's geomID is 0 (fills the struct's tail padding) */
+        uint32_t w8OneGeom;
       };
 
       virtual DeviceRecord getRecord() = 0;
@@ -135,9 +143,15 @@ namespace BARNEY_NS {
       ClusterBLAS clusters = {};
       /*! contiguous per-prim vertices for the traversal kernels */
       float4 *triV = 0;
+      /*! host (w9b): wide nodes of the last build (instanced worlds keep
+          the p4a QMIN rule for the m3q walk) */
+      uint32_t numWideBuilt = 0;
       /*! 4-wide BVH (device), collapsed from the binary SAH BLAS */
       void *wide4 = 0;
       void *wide4Tmap = 0;
+#if BARNEY_W4A_QNODE
+      void *wide4q = 0;
+#endif
       uint32_t *tlSubOf = 0;
       uint32_t tlTopCount = 0;
     };

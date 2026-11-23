@@ -69,6 +69,20 @@ namespace BARNEY_NS {
       bool needsCoverageFilter() const;
       /*! every geometry is a triangle mesh, no volumes */
       bool trianglesOnly() const;
+      /*! no volumes, and every geometry has an AnariMatte material:
+          every hit's BSDF is Lambertian (shading kernel specialization) */
+      bool allMatte() const;
+      /*! triangles only, every material an AnariMatte with a constant
+          color, no normal attributes: every hit takes the lean resolve
+          (ResolveLean.h), which the shading kernel can then do itself */
+      bool leanResolveOnly() const;
+      /*! w9d: number of distinct non-triangle geometry types (user
+          geometry kinds) in the model. Cached: computed on first use
+          after setInstances()/build() (the host asks once per trace
+          launch; it only picks m15's block size, so a stale value after
+          a group-only change costs speed, never correctness) */
+      int numUserGeomTypes() const;
+      mutable int cachedNumUserGeomTypes = -1;
 
       rtc::AccelHandle getInstanceAccel(Device *device)
       {

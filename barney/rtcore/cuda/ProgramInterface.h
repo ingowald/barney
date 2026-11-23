@@ -7,6 +7,89 @@
 #include <type_traits>
 #include "rtcore/cudaCommon/ComputeInterface.h"
 #include "rtcore/cuda/Geom.h"
+#include "rtcore/cuda/W8Locality.h"
+
+/* w3b: BARNEY_W3B_LPT=1 longest-first m3 block order. The m3 kernel
+   (mode 3) runs queue chunk perm[blockIdx.x] when w3b::g_ctl.perm is
+   set (a heavy-first permutation the host builds before the launch
+   from the per-chunk clock() cost the previous launch of the same
+   generation measured, see rtc::w3b in TraceInterface.h), else the
+   w2c reverse order. Everything goes through a __constant__ symbol,
+   never through TraceInterface (w2b: extra state there / a second
+   kernel parameter put the TraceInterface in local memory, +3%). */
+#ifndef BARNEY_W3B_LPT
+# define BARNEY_W3B_LPT 1
+#endif
+#if BARNEY_W3B_LPT && defined(__CUDACC__)
+namespace BARNEY_NS { namespace rtc { namespace w3b {
+  struct Ctl {
+    /*! block -> queue chunk; null = reverse order */
+    const uint32_t     *perm;
+    /*! per-chunk cost out (clock cycles of the warp); null = off */
+    uint32_t           *cost;
+    /*! sum of the costs (for the k x mean threshold) */
+    unsigned long long *sum;
+    /*! w4b (BARNEY_W4B_PDL): per-chunk completion list read by the
+        PDL-launched fused shade, see rtcore/cuda/W4bPdl.h; null = off */
+    uint32_t           *done;
+    /*! w4b: block order when perm is null: bit 0 = forward (else the
+        w2c reverse order), bits 1.. = rot: the first rot/1024 of the
+        blocks run the queue's last chunks (last first), the others
+        then walk forward (BN_W4B fwdMask / rot / rotMask) */
+    uint32_t            ord;
+    /*! w11b DF (BARNEY_W11B_DF): refill kernels fetch their chunks
+        dynamically: [0] next ticket, [1] exited warps (self-cleaning) */
+    uint32_t           *dyn;
+  };
+  static __constant__ Ctl g_ctl;
+  /* w11b: BARNEY_W11B_CTL=1: the refill kernels (m3r/m3rq) and the
+     any-hit kernels (m19*) read their own __constant__ Ctl, so the host
+     re-uploads a Ctl only when that kernel kind's Ctl changed (the
+     per-generation HtoD copy sat between the previous generation's end
+     of shade and the next trace: copy-engine transition, several us) */
+#ifndef BARNEY_W11B_CTL
+# define BARNEY_W11B_CTL 1
+#endif
+/* w11b: BARNEY_W11B_DF=1: the refill kernels (m3r/m3rq, W9bRefill.h)
+   fetch queue chunks dynamically (one global ticket per chunk) instead
+   of owning S consecutive ones, and publish each chunk for the w4b shade
+   as soon as its 32 rays are done (needs BARNEY_W11B_CTL) */
+#ifndef BARNEY_W11B_DF
+# define BARNEY_W11B_DF 0
+#endif
+#if !BARNEY_W11B_CTL
+# undef BARNEY_W11B_DF
+# define BARNEY_W11B_DF 0
+#endif
+#if BARNEY_W11B_CTL
+  static __constant__ Ctl g_ctlR;
+  static __constant__ Ctl g_ctl19;
+#endif
+#if defined(__CUDA_ARCH__)
+  /*! K: 0 = m3/m3q (and every other user), 1 = m3r/m3rq, 2 = m19* */
+  template<int K>
+  inline __device__ const Ctl &ctlK()
+  {
+#if BARNEY_W11B_CTL
+    if constexpr (K == 1) return g_ctlR;
+    if constexpr (K == 2) return g_ctl19;
+#endif
+    return g_ctl;
+  }
+  /*! m3 block -> queue chunk (perm, else the order g_ctl.ord) */
+  template<int K = 0>
+  inline __device__ unsigned chunkOf(unsigned b, unsigned G)
+  {
+    const uint32_t *p = ctlK<K>().perm;
+    if (p) return __ldg(p+b);
+    const uint32_t o = ctlK<K>().ord;
+    if (!(o & 1u)) return G-1u-b;
+    const unsigned r = (unsigned)(((unsigned long long)G*(o >> 1)) >> 10);
+    return b < r ? G-1u-b : b-r;
+  }
+#endif
+} } }
+#endif
 
 namespace BARNEY_NS {
   namespace rtc {
@@ -49,8 +132,47 @@ namespace BARNEY_NS {
                      blockDim.z*gridDim.z);
       }
       
+      /*! w2c: BARNEY_W2C_REV=1 (default) walks the m3 (triangles-only)
+          launch's blocks in reverse queue order: blobs m3 per frame
+          1846 -> 1680 us (4.2M), 3311 -> 2878 us (125M), every
+          generation faster (expensive rays sit at the end of the queue
+          here, so they start first and the launch tail shrinks).
+          4 (default) = modes 3 and 13 (alpha 13: -1.2% on top); 1 = mode 3
+          only; 2 = modes 3, 7, 9, 13 (m7: mixed +0.5%); 3 = scattered
+          order b*7919 mod grid (+6% / +5%: neighbouring warps must run
+          together). 0 = launch order. */
+#ifndef BARNEY_W2C_REV
+# define BARNEY_W2C_REV 4
+#endif
       inline __device__ vec3i getLaunchIndex() const
       {
+#if BARNEY_W2C_REV == 3
+        // experiment: scattered block order (b * prime mod grid)
+        if (traceMode == 3) {
+          const unsigned G = gridDim.x;
+          const unsigned b = (G % 7919u) ? (unsigned)(((unsigned long long)blockIdx.x * 7919ull) % G)
+                                         : blockIdx.x;
+          return vec3i(threadIdx.x+b*blockDim.x,
+                       threadIdx.y+blockIdx.y*blockDim.y,
+                       threadIdx.z+blockIdx.z*blockDim.z);
+        }
+#elif BARNEY_W2C_REV
+# if BARNEY_W3B_LPT && defined(__CUDA_ARCH__)
+        if (traceMode == 3 || traceMode == 19) {
+          const unsigned b = traceMode == 19
+            ? w3b::chunkOf<2>(blockIdx.x,gridDim.x)
+            : w3b::chunkOf<0>(blockIdx.x,gridDim.x);
+          return vec3i(threadIdx.x+b*blockDim.x,
+                       threadIdx.y+blockIdx.y*blockDim.y,
+                       threadIdx.z+blockIdx.z*blockDim.z);
+        }
+# endif
+        if (traceMode == 3 || traceMode == 19 || (BARNEY_W2C_REV == 2 && (traceMode == 7 || traceMode == 9 || traceMode == 13))
+            || (BARNEY_W2C_REV == 4 && traceMode == 13))
+          return vec3i(threadIdx.x+(gridDim.x-1-blockIdx.x)*blockDim.x,
+                       threadIdx.y+blockIdx.y*blockDim.y,
+                       threadIdx.z+blockIdx.z*blockDim.z);
+#endif
         return vec3i(threadIdx.x+blockIdx.x*blockDim.x,
                      threadIdx.y+blockIdx.y*blockDim.y,
                      threadIdx.z+blockIdx.z*blockDim.z);
@@ -142,6 +264,11 @@ namespace BARNEY_NS {
       // ray/traversal state:
       void  *prd;
       const void  *geomData;
+      /*! (formerly unused) w8, BARNEY_W8_FILTERIDS: address of the soup
+          slot (v0,e1,e2) of the candidate the m13 filter is looking at,
+          or 0. Reuses this member so that the TraceInterface layout --
+          kept in local memory by the generic kernels -- does not change
+          (an added member cost spheres/mixed +0.3%). */
       uint64_t debugValue = 0;
       float  tMin;
       Geom::SBTHeader *acceptedSBT;
@@ -176,10 +303,16 @@ namespace BARNEY_NS {
         float tMax;
       };
       int        traceMode  = 0;
+      /*! p4a: 1 in the m3q kernel (m3 walking the 64-byte quantized
+          node copies, BARNEY_P4A_HYBRID 2); a constant per kernel */
+      int        qnWalk     = 0;
       HitRecord *hitRecords = 0;
       /*! split trace: stop traversal at the first accepted hit (set per
           ray by the renderer for occlusion-only rays in opaque worlds) */
       bool       terminateOnHit = false;
+      /*! w8 (W8Locality.h): fused frame, triangles-only traversal records
+          the soup slot in the hit record (geomID | W8_SOUP_FLAG) */
+      int        soupHits = 0;
     };
 
   }

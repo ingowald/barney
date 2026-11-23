@@ -127,6 +127,9 @@ namespace BARNEY_NS {
       AccumTile         *appAccumTiles = 0;
       AuxTiles           auxTiles;
       AuxTiles           appAuxTiles;
+      /*! sRGB quantization thresholds (BARNEY_FAST_SRGB), on the device
+          that runs the linearize kernel; lazily created */
+      float             *d_srgbThr = 0;
 
     
       FrameBuffer *const owner;

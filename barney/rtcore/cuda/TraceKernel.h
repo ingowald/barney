@@ -24,6 +24,11 @@ namespace BARNEY_NS {
       ~TraceKernel2D();
       void launch(vec2i launchDims,
                   const void *kernelData);
+      /*! launch with launch params already on the device (written by a
+          kernel, see Context::prepareTraceLP); kernelData is the host
+          copy, used to pick the kernels */
+      void launchPrepared(vec2i launchDims,
+                          const void *kernelData);
       
       Device        *const device;
       TraceLaunchFct const traceLaunchFct;

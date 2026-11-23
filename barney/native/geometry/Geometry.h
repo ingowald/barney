@@ -74,6 +74,14 @@ namespace BARNEY_NS {
                      const Object::SP &value) override;
     
       HostMaterial::SP getMaterial() const;
+      /*! a normal attribute (any scope) is set: shading normals then
+          come from it, not from the triangle */
+      bool hasNormalAttribute() const
+      {
+        const auto &a = attributes.normalAttribute;
+        return a.faceVarying || a.perVertex || a.perPrim
+          || !std::isnan(a.constant[0]);
+      }
 
       /*! true if this geometry can be traced by the split (traverse-only
           + resolve) kernels: triangles, or a user geometry whose device

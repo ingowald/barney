@@ -68,6 +68,20 @@ namespace BARNEY_NS {
       /*! split modes 1/3/6 (opaque, no cut plane, no volumes): shadow
           rays may stop at their first hit */
       int              shadowAnyHit = 0;
+      /*! the shading kernel resolves the hits itself (fused lean matte
+          resolve, see shadeRays.cu): no m8 launch */
+      int              deferResolve = 0;
+      /*! BARNEY_RAY_SPLIT: the queue holds 64-B hot records (Ray.h) */
+      int              raySplit = 0;
+      /*! host: ray generation of this trace launch (w3b m3 order) */
+      int              generation = -1;
+      /*! w9d, host: block size of the user-geometry resolve kernel (m15);
+          0 = BARNEY_RESOLVE_BLOCK. See Context::makeTraceLP */
+      int              resolveUserBlock = 0;
+      /*! the read queue's path states (p6: in split frames the m13
+          coverage filter keeps the ray's rngSeed in PathState::splitRng,
+          not in the 32-B hot record the PRD would otherwise point at) */
+      PathState       *states = nullptr;
     };
 
 #if BARNEY_DEVICE_PROGRAM

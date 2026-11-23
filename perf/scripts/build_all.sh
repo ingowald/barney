@@ -30,6 +30,11 @@ barney() { # name srcdir [extra cmake args...]
   echo "BUILT $n"
 }
 git -C $BARNEY submodule update --init --recursive
+# bd_optims: cuBQL edit used by barney's generic two-level kernels (w9d L1
+# prefetch, extra w9dPf argument); applied once, idempotent
+if ! grep -q w9dPf $BARNEY/submodules/cuBQL/cuBQL/traversal/rayQueries.h; then
+  (cd $BARNEY && patch -p1 < perf/patches/cubql_w9d_pf.patch)
+fi
 # 2. this branch
 barney opt $BARNEY -DBARNEY_MPI=OFF
 # 3. reference: the fork before the trace optimizations (validate.sh compares against it)

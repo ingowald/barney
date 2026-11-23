@@ -40,6 +40,15 @@ namespace BARNEY_NS {
 
       void finalizeTiles();
       void finalizeFrame();
+      /*! true if gathering the frame only needs stream order after the
+          shading kernels (one local device, no MPI, no staging copy):
+          finalizeFrame then skips its leading device sync, and
+          renderTiles may finalize speculatively before the last count
+          readback */
+      virtual bool gatherIsStreamOrdered() const { return false; }
+      /*! set by renderTiles when the (speculative) finalize already ran
+          after the last generation: LocalContext::render skips it */
+      bool finalizedEarly = false;
 
       /*! gather color (and optionally, if not null) linear normal, from
         all GPUs (and ranks). lienarColor and lienarNormal are
