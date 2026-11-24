@@ -43,3 +43,6 @@ samples/advanced/optix7course/models/
 
 log
 !perf/scripts/build_*.sh
+
+# perf: patches applied by the build scripts must be tracked
+!perf/patches/*.patch

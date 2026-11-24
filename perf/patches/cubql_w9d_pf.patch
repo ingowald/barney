@@ -1,0 +1,75 @@
+diff --git a/submodules/cuBQL/cuBQL/traversal/rayQueries.h b/submodules/cuBQL/cuBQL/traversal/rayQueries.h
+index 1a983f5..9a9fefe 100644
+--- a/submodules/cuBQL/cuBQL/traversal/rayQueries.h
++++ b/submodules/cuBQL/cuBQL/traversal/rayQueries.h
+@@ -137,7 +137,10 @@ namespace cuBQL {
+                        BinaryBVH<T,3> bvh,
+                        /*! REFERENCE to a ray, so 'enterBlas()' can modify it */
+                        ray_t<T> &ray,
+-                       bool dbg=false);
++                       bool dbg=false,
++                       /*! w9d (barney): L1-prefetch the children's child
++                           pairs before the box tests */
++                       bool w9dPf=false);
+       
+       /*! two-level BVH ray traversal, where the BVH is made up of a
+         "TLAS" (top-level acceleration structure) that itself contains
+@@ -162,7 +165,10 @@ namespace cuBQL {
+                        BinaryBVH<T,3> bvh,
+                        /*! REFERENCE to a ray, so 'enterBlas()' can modify it */
+                        ray_t<T> &ray,
+-                       bool dbg=false);
++                       bool dbg=false,
++                       /*! w9d (barney): L1-prefetch the children's child
++                           pairs before the box tests */
++                       bool w9dPf=false);
+     }
+ 
+   } // ::cuBQL::shrinkingRayQuery
+@@ -703,7 +709,8 @@ namespace cuBQL {
+               BinaryBVH<T,3> bvh,
+               /*! REFERENCE to a ray, so 'enterBlas()' can modify it */
+               ray_t<T> &ray,
+-              bool _dbg)
++              bool _dbg,
++              bool w9dPf)
+   {
+ // #ifdef NDEBUG
+     const bool dbg = false;
+@@ -804,6 +811,17 @@ namespace cuBQL {
+         uint32_t n1Idx = (uint32_t)node.offset+1;
+         node_t n0 = bvh.nodes[n0Idx];
+         node_t n1 = bvh.nodes[n1Idx];
++#if defined(__CUDA_ARCH__)
++        if (w9dPf) {
++          // w9d: the child pair a descent would load next, per child
++          if (n0.admin.count == 0)
++            asm volatile("prefetch.global.L1 [%0];"
++                         :: "l"(bvh.nodes + n0.admin.offset));
++          if (n1.admin.count == 0)
++            asm volatile("prefetch.global.L1 [%0];"
++                         :: "l"(bvh.nodes + n1.admin.offset));
++        }
++#endif
+         scalar_t node_t0 = scalar_t(0), node_t1 = scalar_t(0);
+         bool o0 = rayIntersectsBox(node_t0,ray,rcp_dir,n0.bounds,dbg);
+         bool o1 = rayIntersectsBox(node_t1,ray,rcp_dir,n1.bounds,dbg);
+@@ -906,7 +924,8 @@ namespace cuBQL {
+               BinaryBVH<T,3> bvh,
+               /*! REFERENCE to a ray, so 'enterBlas()' can modify it */
+               ray_t<T> &ray,
+-              bool dbg)
++              bool dbg,
++              bool w9dPf)
+   {
+     auto perLeaf = [dbg,&bvh,&ray,
+                     enterBlas,
+@@ -923,7 +942,7 @@ namespace cuBQL {
+       return ray.tMax;
+     };
+     shrinkingRayQuery::twoLevel::forEachLeaf
+-      (enterBlas,leaveBlas,perLeaf,bvh,ray,dbg);
++      (enterBlas,leaveBlas,perLeaf,bvh,ray,dbg,w9dPf);
+   }
+   
+ } // ::cuBQL
