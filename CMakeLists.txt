@@ -248,9 +248,7 @@ add_library(barney_config INTERFACE)
 target_link_libraries(barney_config INTERFACE anari::helium)
 target_include_directories(barney_config INTERFACE
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}>
-#  $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/3rdParty/glm/include/>
-#  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/barney/include>
   ${CMAKE_CURRENT_LIST_DIR}
   ${CMAKE_CURRENT_LIST_DIR}/barney
   # for any owl::common stuff
@@ -278,20 +276,6 @@ include(CMakePackageConfigHelpers)
 # ==================================================================
 set(BARNEY_HAVE_NANOVDB ON)
 set(BARNEY_USE_MULTI_SCATTERING ON)
-#option(BARNEY_USE_MULTI_SCATTERING
-#  "Enable volumetric multi-scattering (HG phase, volume bounce tracking)"
-#  OFF)
-
-# iw - moved this to barneyConfig.h.in
-# 
-#target_compile_definitions(barney_config INTERFACE
-#  BARNEY_HAVE_NANOVDB=$<BOOL:${BARNEY_HAVE_NANOVDB}>
-#  BARNEY_USE_MULTI_SCATTERING=$<BOOL:${BARNEY_USE_MULTI_SCATTERING}>)
-#
-#if (BARNEY_USE_MULTI_SCATTERING)
-#  message("#barney: BARNEY_USE_MULTI_SCATTERING=ON")
-#endif()
-
 
 # ------------------------------------------------------------------
 # External field plugins
