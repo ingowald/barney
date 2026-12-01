@@ -41,16 +41,12 @@ namespace BARNEY_NS {
     
     BarneyMPIDevice::BarneyMPIDevice()
       : BarneyDevice()
-    {
-      m_enable_multiGPU = 0;
-    }
+    {}
   
     BarneyMPIDevice::BarneyMPIDevice(ANARILibrary library,
                                      const std::string &subType)
       : BarneyDevice(library,subType)
-    {
-      m_enable_multiGPU = 0;
-    }
+    {}
   
     BarneyMPIDevice::~BarneyMPIDevice()
     {

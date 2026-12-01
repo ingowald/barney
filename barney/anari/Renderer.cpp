@@ -10,7 +10,9 @@ namespace BARNEY_NS {
     Renderer::Renderer(BarneyGlobalState *s)
       : Object(ANARI_RENDERER, s), m_backgroundImage(this)
     {
-      barneyRenderer = bnRendererCreate(deviceState()->tether->context, "default");
+      barneyRenderer = bnRendererCreate(deviceState()->tether->context,
+                                        deviceState()->slot,
+                                        "default");
     }
 
     Renderer::~Renderer()

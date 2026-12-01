@@ -227,21 +227,25 @@ namespace BARNEY_NS {
         reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
                       "last frame had a instID buffer request, but never mapped it");
 
+      auto &deferred = state->tether->deferredRenderCall;
       if (state->slot == 0) {
         auto &peers = state->tether->devices;
         state->tether->numRenderCallsOutstanding = (int)peers.size();
-        state->tether->deferredRenderCall.model = model;
-        state->tether->deferredRenderCall.renderer = m_renderer->barneyRenderer;
-        state->tether->deferredRenderCall.fb = m_bnFrameBuffer;
-        state->tether->deferredRenderCall.camera = m_camera->barneyCamera();
+        deferred.renderers.assign(peers.size(),nullptr);
+        deferred.models.assign(peers.size(),nullptr);
+        deferred.fb = m_bnFrameBuffer;
+        deferred.camera = m_camera->barneyCamera();
       }
+      assert(state->slot >= 0 && state->slot < (int)deferred.models.size());
+      deferred.renderers[state->slot] = m_renderer->barneyRenderer;
+      deferred.models[state->slot]    = model;
       --state->tether->numRenderCallsOutstanding;
       if (state->tether->numRenderCallsOutstanding == 0) {
-        bnRender(state->tether->deferredRenderCall.renderer,
-                 state->tether->deferredRenderCall.model,
-                 state->tether->deferredRenderCall.camera,
-                 state->tether->deferredRenderCall.fb
-                 );
+        bnRender(deferred.renderers.data(),
+                 deferred.models.data(),
+                 (int)deferred.models.size(),
+                 deferred.camera,
+                 deferred.fb);
         m_lastFrameWasFirstFrame = firstFrame;
       }
       m_didMapChannel.depth = false;

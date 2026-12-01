@@ -59,10 +59,11 @@ namespace BARNEY_NS {
       int numRenderCallsOutstanding = 0;
       struct {
         BNCamera camera;
-        BNRenderer renderer;
         BNFrameBuffer fb;
-        std::vector<BNModel> models;
-        // BNModel model;
+        /*! one renderer and one model per tethered device (ie, per
+            slot), indexed by slot */
+        std::vector<BNRenderer> renderers;
+        std::vector<BNModel>    models;
       } deferredRenderCall;
 
       std::vector<BarneyDevice *> devices;
@@ -150,13 +151,6 @@ namespace BARNEY_NS {
       int slot = -1;
 
       std::shared_ptr<Tether> tether;
-
-      /*! created models get consecutive IDs, which allows us for
-        identifying which models created by which (tethered) device(s)
-        belong togther. Ie, if two devices A and B are tethered, then
-        the i'th model of A is always tethered with the i'th model of
-        B (and vice versa) */
-      int nextUniqueModelID = 0;
 
       bool hasBeenCommitted = false;
 

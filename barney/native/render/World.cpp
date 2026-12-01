@@ -8,12 +8,15 @@
 #include "native/material/HostMaterial.h"
 #include "native/render/MaterialRegistry.h"
 #include "native/render/SamplerRegistry.h"
+#include "native/Group.h"
+#include "native/light/Light.h"
+#include "native/common/InstanceTransform.h"
 
 namespace BARNEY_NS {
   namespace native {
 
     World::World(Device *device)
-      : device(device)
+      : Object(device)
     {
       // perLogical.resize(devices->numLogical);
       // for (auto device : *devices) {
@@ -38,6 +41,7 @@ namespace BARNEY_NS {
         if (pld->pointLights)  rtc->freeMem(pld->pointLights);
         if (pld->motionDeltas) rtc->freeMem(pld->motionDeltas);
         if (pld->instanceOrientations) rtc->freeMem(pld->instanceOrientations);
+        if (instanceGroup) rtc->freeGroup(instanceGroup);
       // }
     }
 
@@ -174,5 +178,200 @@ namespace BARNEY_NS {
       // }
     }
 
+    void World::setInstances(Group **groups,
+                             const affine3f *xfms,
+                             int numUserInstances)
+    {
+      for (int i=0;i<numUserInstances;i++)
+        if (!usableInstanceTransform(xfms[i]))
+          throw std::runtime_error("invalid instance transform: requires a finite inverse");
+      instances.groups.resize(numUserInstances);
+      instances.xfms.resize(numUserInstances);
+      for (int i=0;i<numUserInstances;i++) {
+        auto g = groups[i];
+        instances.groups[i]
+          = g
+          ? g->shared_from_this()->as<Group>()
+          : Group::SP{};
+      }
+      std::copy(xfms,xfms+numUserInstances,instances.xfms.data());
+      setInstanceOrientations(instances.xfms);
+      device->sbtDirty = true;
+      if (instanceGroup) {
+        device->rtc->freeGroup(instanceGroup);
+        instanceGroup = 0;
+      }
+    }
+
+    void World::setInstanceAttributes(const std::string &which,
+                                      const PODData::SP &data)
+    {
+      if (which == "instID")
+        instanceUserIDs = data;
+      else if (which == "attribute0")
+        instanceAttributes[0] = data;
+      else if (which == "attribute1")
+        instanceAttributes[1] = data;
+      else if (which == "attribute2")
+        instanceAttributes[2] = data;
+      else if (which == "attribute3")
+        instanceAttributes[3] = data;
+      else if (which == "attribute4" || which == "color")
+        instanceAttributes[4] = data;
+      else
+        std::cout << "#barney: un-recognized instance attribute '" << which << "'" << std::endl;
+    }
+
+    void World::updateWorldLightsFromInstances()
+    {
+      std::vector<QuadLight::DD> quadLights;
+      std::vector<DirLight::DD>  dirLights;
+      std::vector<PointLight::DD> pointLights;
+      std::pair<EnvMapLight::SP,affine3f> envLight;
+
+      for (int i = 0; i < (int)instances.groups.size(); i++) {
+        Group *group = instances.groups[i].get();
+        if (!group || !group->lights)
+          continue;
+        for (auto &light : group->lights->items) {
+          if (!light)
+            continue;
+          if (QuadLight::SP quadLight = light->as<QuadLight>()) {
+            quadLights.push_back(quadLight->getDD(instances.xfms[i]));
+            continue;
+          }
+          if (DirLight::SP dirLight = light->as<DirLight>()) {
+            dirLights.push_back(dirLight->getDD(instances.xfms[i]));
+            continue;
+          }
+          if (PointLight::SP pointLight = light->as<PointLight>()) {
+            pointLights.push_back(pointLight->getDD(instances.xfms[i]));
+            continue;
+          }
+          if (EnvMapLight::SP el = light->as<EnvMapLight>()) {
+            envLight = {el, instances.xfms[i]};
+            continue;
+          }
+          throw std::runtime_error("un-handled type of light!?");
+        }
+      }
+      set(envLight.first, envLight.second);
+      set(quadLights);
+      set(dirLights);
+      set(pointLights);
+    }
+
+    /*! flattens the list of (user) instances into a list of rtc
+        instances; note each Group can contain more than one rtc
+        group, so there's not a one-to-one mapping between those */
+    void World::flattenInstancesForDevice(Device *device,
+                                          std::vector<rtc::Group *> *rtcGroups,
+                                          std::vector<affine3f> &rtcTransforms,
+                                          std::vector<int> *inputInstIDs)
+    {
+      for (int i = 0; i < (int)instances.groups.size(); i++) {
+        Group *group = instances.groups[i].get();
+        if (!group)
+          continue;
+        auto &groupRTC = group->rtc;
+
+        auto append = [&](rtc::Group *rtcGroup) {
+          if (!rtcGroup)
+            return;
+          if (rtcGroups)
+            rtcGroups->push_back(rtcGroup);
+          rtcTransforms.push_back(instances.xfms[i]);
+          if (inputInstIDs)
+            inputInstIDs->push_back(i);
+        };
+
+        append(groupRTC.userGeomGroup);
+        append(groupRTC.volumeGeomsGroup);
+        append(groupRTC.triangleGeomGroup);
+        for (auto volumeGroup : groupRTC.volumeGroups)
+          append(volumeGroup);
+      }
+    }
+
+    void World::setInstanceMotionDeltas(const affine3f *deltas,
+                                        int numInstances)
+    {
+      if (!deltas || numInstances <= 0) {
+        setMotionDeltas({});
+        return;
+      }
+      if (numInstances != (int)instances.groups.size()) {
+        std::cout << "#barney: ignoring motion-delta update with mismatched instance count"
+                  << std::endl;
+        return;
+      }
+      std::vector<affine3f> flat;
+      flat.reserve(instances.groups.size());
+      for (int i = 0; i < (int)instances.groups.size(); i++) {
+        Group *group = instances.groups[i].get();
+        if (!group) continue;
+        auto &groupRTC = group->rtc;
+        int appendCount = 0;
+        if (groupRTC.userGeomGroup)     appendCount++;
+        if (groupRTC.volumeGeomsGroup)  appendCount++;
+        if (groupRTC.triangleGeomGroup) appendCount++;
+        appendCount += (int)groupRTC.volumeGroups.size();
+        for (int k = 0; k < appendCount; k++)
+          flat.push_back(deltas[i]);
+      }
+      setMotionDeltas(flat);
+    }
+    
+    void World::updateInstanceTransforms(const affine3f *xfms,
+                                         int numInstances)
+    {
+      if (numInstances != (int)instances.groups.size()) {
+        std::cout << "#barney: ignoring transform-only update with mismatched instance count"
+                  << std::endl;
+        return;
+      }
+      for (int i=0;i<numInstances;i++)
+        if (!usableInstanceTransform(xfms[i]))
+          throw std::runtime_error("invalid instance transform: requires a finite inverse");
+      std::copy(xfms, xfms + numInstances, instances.xfms.data());
+      setInstanceOrientations(instances.xfms);
+
+      updateWorldLightsFromInstances();
+
+      if (!instanceGroup)
+        return;
+      
+      std::vector<affine3f> rtcTransforms;
+      flattenInstancesForDevice(device, nullptr, rtcTransforms, nullptr);
+      
+      instanceGroup->setTransforms(rtcTransforms);
+      instanceGroup->refitAccel();
+    }
+
+    void World::build()
+    {
+      // Keep light extraction identical to transform-only updates.
+      updateWorldLightsFromInstances();
+      
+      std::vector<int>          inputInstIDs;
+      std::vector<affine3f>     rtcTransforms;
+      std::vector<rtc::Group *> rtcGroups;
+      flattenInstancesForDevice(device,
+                                &rtcGroups,
+                                rtcTransforms,
+                                &inputInstIDs);
+      
+      if (instanceGroup) {
+        device->rtc->freeGroup(instanceGroup);
+        instanceGroup = 0;
+      }
+      instanceGroup
+        = device->rtc->createInstanceGroup(rtcGroups,
+                                           inputInstIDs,
+                                           rtcTransforms);
+      if (instanceGroup)
+        instanceGroup->buildAccel();
+    }
+    
   } // ::BARNEY_NS::native
 } // ::BARNEY_NS

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "native/DeviceGroup.h"
+#include "native/Object.h"
 #include "native/render/Sampler.h"
 #include "native/render/DeviceWorld.h"
 
@@ -24,7 +25,7 @@ namespace BARNEY_NS {
       already has per-LDG sampler registry etc, so could/should also
       keep this data, too
     */
-    struct World {
+    struct World : public Object {
       typedef std::shared_ptr<World> SP;
 
       using DD = DeviceWorld;
@@ -33,8 +34,15 @@ namespace BARNEY_NS {
         affine3f        xfm;
       } envMapLight;
 
-      World(Device *device);//LDGContext *ldgContext);
+      World(Device *device);
       virtual ~World();
+
+      /*! pretty-printer for printf-debugging */
+      std::string toString() const override
+      { return "World{}"; }
+
+      /*! (re-)builds the instance accel for the current instances */
+      void build();
 
       void set(const std::vector<QuadLight::DD> &quadLights);
       void set(const std::vector<DirLight::DD> &dirLights);
@@ -89,7 +97,6 @@ namespace BARNEY_NS {
       // std::vector<PLD> perLogical;
       // DevGroup::SP const devices;
       // LDGContext *const ldgContext;
-      Device *const device;
     };
 
   }

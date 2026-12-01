@@ -288,24 +288,11 @@ namespace BARNEY_NS {
           gpuIDs.push_back(dev->m_cudaDevice % numGPUs);
         }
       } else {
-        // first device did NOT have a cudadevice set - this means the
-        // app is NOT using explicit tethering (where it creates a
-        // (tethered) anari device for each gpu), which in turn means
-        // we're an independent device that didn't have any cuda gpu
-        // explicitly attached to it.... which means we could in theory
-        // use multiple GPU" << 
-        if (m_enable_multiGPU) {
-          std::cout << "#banari: no GPUs selected, but multi-gpu enabled"
-                    << " -> picking all " << numGPUs << " rtc devices"
-                    << std::endl;
-          for (int i=0;i<numGPUs;i++)
-            gpuIDs.push_back(i);
-        } else {
-          std::cout << "#banari: no GPUs selected, and multi-gpu disabled"
-                    << " -> picking gpu 0"
-                    << std::endl;
-          gpuIDs = {0};
-        }
+        // first device did NOT have a cudadevice set. each (tethered)
+        // anari device drives exactly one barney device (slot), so
+        // just assign gpus round-robin, one per tethered device.
+        for (int i=0;i<(int)state->tether->devices.size();i++)
+          gpuIDs.push_back(i % numGPUs);
       }
 
       std::vector<int> dgIDs;
@@ -360,8 +347,6 @@ namespace BARNEY_NS {
       m_cudaDevice = getParam<int>("cudaDevice", m_cudaDevice);
       m_dataGroupID = getParam<int>("dataGroupID", m_dataGroupID);
 
-      m_enable_multiGPU
-        = getParam<int>("enable_multiGPU",m_enable_multiGPU);
       if (m_cudaDevice != -2)
         std::cout << "#banari: found 'cudaDevice' = " << m_cudaDevice << std::endl;
 

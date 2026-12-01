@@ -16,6 +16,7 @@
 #include "native/volume/Volume.h"
 #include "native/geometry/Geometry.h"
 #include "native/Group.h"
+#include "native/render/World.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -207,10 +208,10 @@ namespace BARNEY_NS {
       globalTraceImpl->traceRays(worlds,rngSeed,needHitIDs);
     }
 
-    // std::shared_ptr<GlobalModel> Context::createModel()
-    // {
-    //   return GlobalModel::create(this);
-    // }
+    std::shared_ptr<World> Context::createModel(int slot)
+    {
+      return std::make_shared<World>(devices[slot]);
+    }
   
     std::shared_ptr<Renderer> Context::createRenderer(int slot)
     {

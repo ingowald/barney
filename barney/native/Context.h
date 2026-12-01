@@ -97,8 +97,10 @@ namespace BARNEY_NS {
       virtual std::shared_ptr<FrameBuffer>
       createFrameBuffer() = 0;
       
-      // std::shared_ptr<GlobalModel>
-      // createModel();
+      /*! creates a new model (ie, world of instances) on the given
+          slot's device */
+      std::shared_ptr<World>
+      createModel(int slot);
     
       std::shared_ptr<Renderer>
       createRenderer(int slot);
