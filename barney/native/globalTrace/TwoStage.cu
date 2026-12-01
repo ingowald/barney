@@ -133,10 +133,10 @@ namespace BARNEY_NS {
       profHook = twoStageProfHook;
 #endif
 
-      if (context->devices->size() != 1)
+      if (context->devices.size() != 1)
         throw std::runtime_error
           ("twostage all2all currently only works for one device per rank");
-      this->device = context->devices->get(0);
+      this->device = context->devices[0];
     
       if (topo->islands.size() != 1)
         throw std::runtime_error
@@ -417,7 +417,7 @@ namespace BARNEY_NS {
 
   
 
-    void TwoStage::traceRays(GlobalModel *model,
+    void TwoStage::traceRays(const std::vector<World *> &worlds,
                              uint32_t rngSeed,
                              bool needHitIDs) 
     {
@@ -427,7 +427,7 @@ namespace BARNEY_NS {
       sendAndReceiveRays_crossNodes();
       sendAndReceiveRays_intraNode();
 
-      traceAllReceivedRays(model,rngSeed,needHitIDs);
+      traceAllReceivedRays(worlds,rngSeed,needHitIDs);
 
       exchangeHits_intraNode();
       reduceHits_intraNode();
@@ -436,7 +436,7 @@ namespace BARNEY_NS {
     }
 
 
-    void TwoStage::traceAllReceivedRays(GlobalModel *model,
+    void TwoStage::traceAllReceivedRays(const std::vector<World *> &worlds,
                                         uint32_t rngSeed,
                                         bool needHitIDs)
     {
@@ -470,7 +470,7 @@ namespace BARNEY_NS {
           if (logQueues) 
             printf("localtrace r%i total rays %i\n",
                    myGID,numRaysWeHaveTotal);
-        context->traceRaysLocally(model,rngSeed,needHitIDs);
+        context->traceRaysLocally(worlds,rngSeed,needHitIDs);
         device->rtc->sync();
         LEAVE(numRaysWeHaveTotal,"localTrace");
       }
