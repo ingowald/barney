@@ -26,7 +26,7 @@ namespace BARNEY_NS {
       };
 
       typedef std::shared_ptr<QuadLight> SP;
-      QuadLight(Device *device);
+      QuadLight(Device *device) : Light(device) {}
       // Context *context,
       //           const DevGroup::SP &devices)
       //   : Light(context,devices)

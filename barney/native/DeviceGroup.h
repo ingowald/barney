@@ -71,8 +71,11 @@ namespace BARNEY_NS {
       rtc::TraceKernel2D *traceRays = 0;
       RayQueue     *rayQueue = 0;
 
+      /*! index of this device in its context's list of (local)
+          devices; same as localRank() */
       int deviceIdx;
-      int dataRankInThisDevice;
+      /*! the data rank (data group) that this device holds */
+      int dataRankInThisDevice = -1;
       // DevGroup::SP         devices;
       std::shared_ptr<HostMaterial>     defaultMaterial = 0;
       std::shared_ptr<SamplerRegistry>  samplerRegistry = 0;

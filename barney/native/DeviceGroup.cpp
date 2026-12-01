@@ -65,7 +65,8 @@ namespace BARNEY_NS {
         geomTypes(rtc),
         topo(topo),
         _localRank(localRank),
-        _globalRank(topo->myOffset+localRank)
+        _globalRank(topo->myOffset+localRank),
+        deviceIdx(localRank)
     {
       assert(_localRank == topo->allDevices[_globalRank].local); 
       rayQueue = new RayQueue(this);
@@ -89,6 +90,13 @@ namespace BARNEY_NS {
           rtc->freeGeomType(pair.second);
           pair.second = 0;
         }
+      // the registries (and default material) free their device
+      // memory through rtc in their destructors, so must also go
+      // before rtc does (member destructors would only run after
+      // this destructor's body).
+      defaultMaterial.reset();
+      materialRegistry.reset();
+      samplerRegistry.reset();
       delete rtc;
     }
 

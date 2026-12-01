@@ -17,7 +17,7 @@ namespace BARNEY_NS {
       };
     
       typedef std::shared_ptr<DirLight> SP;
-      DirLight(Device *device);
+      DirLight(Device *device) : Light(device) {}
       // Context *context,
       //          const DevGroup::SP &devices)
       //   : Light(context,devices)

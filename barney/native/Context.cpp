@@ -83,6 +83,7 @@ namespace BARNEY_NS {
         // int localDeviceRank = (int)allLocalDevices.size();
         Device *device 
           = new Device(rtc,topo.get(),this,localDevIdx);//localDeviceRank);
+        device->dataRankInThisDevice = dgID;
           
         // devicesForThisLDG.push_back(device);
         allLocalDevices.push_back(device);

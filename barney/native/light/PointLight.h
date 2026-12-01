@@ -25,7 +25,7 @@ namespace BARNEY_NS {
       };
     
       typedef std::shared_ptr<PointLight> SP;
-      PointLight(Device *device);
+      PointLight(Device *device) : Light(device) {}
       // Context *context,
       //            const DevGroup::SP &devices)
       //   : Light(context,devices)

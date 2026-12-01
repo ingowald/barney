@@ -34,6 +34,15 @@ set(BANARI_SOURCES
   light/Point.cpp
   light/Quad.h
   light/Quad.cpp
+  # -----------
+  multiGPU/Device.h
+  multiGPU/Device.cpp
+  multiGPU/Object.h
+  multiGPU/Object.cpp
+  multiGPU/Array.h
+  multiGPU/Array.cpp
+  multiGPU/Frame.h
+  multiGPU/Frame.cpp
 
   SingleDeviceLibrary.cpp
   
@@ -122,6 +131,9 @@ target_include_directories(anari_library_barney_${backend}_static PRIVATE
 target_link_libraries(anari_library_barney_${backend}_static PUBLIC
   barney_${backend}_static
   anari::helium
+  # the multiGPU device drives its per-GPU child devices through the
+  # anari front-end API
+  anari::anari
 )
 rtc_library_properties(anari_library_barney_${backend}_static)
 
