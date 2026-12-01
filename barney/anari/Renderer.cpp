@@ -61,7 +61,8 @@ namespace BARNEY_NS {
         const bn_float4 *texels
           = (const bn_float4 *)m_backgroundImage->data();
         barneyBackgroundImage
-          = bnTexture2DCreate(deviceState()->tether->context,-1,
+          = bnTexture2DCreate(deviceState()->tether->context,
+                              deviceState()->slot,
                               BN_FLOAT4,sx,sy,
                               texels,
                               BN_TEXTURE_LINEAR,
