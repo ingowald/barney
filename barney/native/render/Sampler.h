@@ -197,7 +197,17 @@ namespace BARNEY_NS {
       return out;
     }
     
+    /* On HIP this must not be inlined: every possibly-mapped material
+       parameter calls it, and inlining all those copies makes
+       DeviceMaterial::createBSDF (~750KB) exceed the short-branch
+       range. AMDGPU branch relaxation then uses s[30:31] (the return
+       address) for its long branches without saving it, so the
+       function returns to a garbage address (random GPU memory faults
+       / hangs in release builds). */
     inline __rtc_device
+#if defined(__HIP__)
+    __attribute__((noinline))
+#endif
     vec4f Sampler::DD::eval(const HitAttributes &inputs,
                              bool dbg) const
     {
