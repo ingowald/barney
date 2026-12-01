@@ -7,6 +7,11 @@
 #include "native/Context.h"
 #include "native/fb/TiledFB.h"
 
+/*! if set, we write - and gather/reduce/reconstitute - the aux
+    channels (depth, alpha, objID etc) only on the frist frame being
+    accumulated. */
+#define DO_AUX_CHANNELS_ONLY_ON_FIRST_FRAME 1
+
 namespace BARNEY_NS {
   namespace native {
 
@@ -173,10 +178,6 @@ namespace BARNEY_NS {
         this frame buffer's accumulation buffer. Note this is counted
         in *samples*, not *frames*. */
       uint32_t    accumID = 0;
-
-      /*! kernel that converts from a linear device-side float4 format
-        to a linear device-side ufixed8 format */
-      rtc::ComputeKernel2D *linear_toFixed8 = 0;
 
       const bool  isOwner;
       bool  showCrosshairs = false;

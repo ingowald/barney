@@ -36,6 +36,13 @@ namespace BARNEY_NS {
         dd.world     = world->getDD();//,rngSeed);
         dd.accel     = world->getInstanceAccel();
         dd.cutPlane  = activeCutPlane;
+
+        if (FromEnv::logQueues) {
+          std::stringstream ss;
+          ss << "#bn(" << myRank() << "): ## ray queue kernel TRACE rays " << dd.rays << std::endl;
+          ss << "#bn(" << myRank() << "): ## ray queue kernel TRACE hit ids " << dd.hitIDs << " need = " << int(needHitIDs) << std::endl;
+          std::cout << ss.str();
+        }
         
         if (dd.numRays == 0 || dd.accel == 0) {
           /* iw - it's perfectly valid for an app to 'render' a model
@@ -59,6 +66,11 @@ namespace BARNEY_NS {
       for (auto device : devices) {
         SetActiveGPU forDuration(device);
         device->rtc->sync();
+      }
+      if (FromEnv::logQueues) {
+        std::stringstream ss;
+        ss << "#bn(" << myRank() << "): ## ray queue kernel TRACE DONE" << std::endl;
+        std::cout << ss.str();
       }
     }
 

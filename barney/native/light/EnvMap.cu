@@ -10,56 +10,7 @@
 namespace BARNEY_NS {
   namespace native {
 
-    // RTC_IMPORT_COMPUTE2D(computeWeights_xy);
-    // RTC_IMPORT_COMPUTE1D(computeCDFs_doLine);
-    // RTC_IMPORT_COMPUTE1D(normalize_cdf_y);
-  
-    // EnvMapLight::PLD *EnvMapLight::getPLD(Device *device)
-    // { return &perLogical[device->contextRank()]; }
 
-    /*! computes an importance sampling weight for each pixel; gets
-      called with one thread per pixel, in a 2d launch */
-//     struct ComputeWeights_xy {
-//       float *allLines_cdf_x;
-//       rtc::TextureObject texture;
-//       vec2i textureDims;
-
-// #if RTC_DEVICE_CODE
-//       inline __rtc_device
-//       void run(const rtc::ComputeInterface &ci);
-// #endif
-//     };
-  
-    /*! this kernel does one thread per line, then this one thread does
-      entire line. not great, but we're not doing this per frame,
-      anyway */
-//     struct ComputeCDFs_doLine {
-//       float *cdf_y;
-//       float *allLines_cdf_x;
-//       vec2i textureDims;
-
-// #if RTC_DEVICE_CODE
-//       inline __rtc_device
-//       void run(const rtc::ComputeInterface &ci);
-// #endif
-//     };
-
-  
-    /*! run by a single thread, to normalize the cdf_y */
-//     struct Normalize_cdf_y {
-//       float       *cdf_y;
-//       const float *allLines_cdf_x;
-//       vec2i        textureDims;
-    
-// #if RTC_DEVICE_CODE
-//       inline __rtc_device
-//       void run(const rtc::ComputeInterface &ci);
-// #endif
-//     };
-
-
-    // inline __rtc_device
-    // void Normalize_cdf_y::run(const rtc::ComputeInterface &ci)
     __rtc_global
     void Normalize_cdf_y(const rtc::ComputeInterface &ci,
                          float       *cdf_y,
@@ -88,9 +39,6 @@ namespace BARNEY_NS {
 #endif
     }
   
-    // inline __rtc_device
-    // void ComputeWeights_xy::run(const rtc::ComputeInterface &ci)
-
     __rtc_global
     void ComputeWeights_xy(const rtc::ComputeInterface &ci,
                            float *allLines_cdf_x,
@@ -124,9 +72,7 @@ namespace BARNEY_NS {
       allLines_cdf_x[ix+textureDims.x*iy] = weight;
 #endif
     }
-  
-    // inline __rtc_device
-    // void ComputeCDFs_doLine::run(const rtc::ComputeInterface &ci)
+
     __rtc_global
     void ComputeCDFs_doLine(const rtc::ComputeInterface &ci,
                             float *cdf_y,
@@ -303,14 +249,7 @@ namespace BARNEY_NS {
           = rtc->createBuffer(sizeof(float));
         pld->allCDFs_x
           = rtc->createBuffer(sizeof(float));
-      
-        // pld->computeWeights_xy
-        //   = createCompute_computeWeights_xy(rtc);
-        // pld->computeCDFs_doLine
-        //   = createCompute_computeCDFs_doLine(rtc);
-        // pld->normalize_cdf_y
-        //   = createCompute_normalize_cdf_y(rtc);
-      // }
+
     }
 
     EnvMapLight::~EnvMapLight()
@@ -384,9 +323,6 @@ namespace BARNEY_NS {
       return false;
     }
   
-    // RTC_EXPORT_COMPUTE2D(computeWeights_xy,ComputeWeights_xy);
-    // RTC_EXPORT_COMPUTE1D(computeCDFs_doLine,ComputeCDFs_doLine);
-    // RTC_EXPORT_COMPUTE1D(normalize_cdf_y,Normalize_cdf_y);
   }
 }
 
