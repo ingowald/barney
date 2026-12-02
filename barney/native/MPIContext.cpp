@@ -43,7 +43,6 @@ namespace BARNEY_NS {
       }
       int myCount = devices.size();
       int allCount = worldComm.allReduceAdd(myCount);
-      PRINT(myCount); PRINT(allCount);
       
       std::vector<WorkerTopo::Device> allDevices(allCount);
       worldComm.allGather(allDevices.data(),
