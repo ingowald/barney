@@ -69,8 +69,11 @@ namespace BARNEY_NS {
         std::vector<int>       userIDs;
       } instances;
       rtc::Group *instanceGroup = 0;
+      /*! returns the instance accel, or 0 if this world has no
+          instance group (eg, an empty data group on this rank) */
       rtc::AccelHandle getInstanceAccel()
       {
+        if (!instanceGroup) return 0;
         return rtc::getAccelHandle(instanceGroup);
       }
       
