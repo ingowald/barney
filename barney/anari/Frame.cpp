@@ -289,8 +289,7 @@ namespace BARNEY_NS {
       int numPixels = *width * *height;
       if (channel == "channel.color") {
         if (m_channelBuffers.color)
-          throw std::runtime_error(
-                                   "trying to map color buffer, but color buffer already mapped");
+          throw std::runtime_error("trying to map color buffer, but color buffer already mapped");
         m_channelBuffers.color = new uint32_t[numPixels
                                               * (m_channelTypes.color == ANARI_FLOAT32_VEC4 ? 4 : 1)];
         bnFrameBufferRead(m_bnFrameBuffer,

@@ -167,6 +167,7 @@ namespace BARNEY_NS {
             auxTiles.depth[tileID].f[tileOfs] = incomingZ;
         }
 #endif
+        
         /* any non-zero _fragment_ will always get accumulated, for every
            wave and every genertaion */
         if (fragment.x > 0.f)

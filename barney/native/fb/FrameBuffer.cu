@@ -119,6 +119,7 @@ namespace BARNEY_NS {
       if (iy >= numPixels.y) return;
       int idx = ix+numPixels.x*iy;
       vec4f v = in[idx];
+
       v = saturate(v);
       if (SRGB)
         (vec3f&)v = linear_to_srgb((vec3f&)v);
@@ -213,7 +214,7 @@ namespace BARNEY_NS {
 
     void FrameBuffer::finalizeFrame()
     {
-      if (isAltFrame) return;
+      if (isAltFrame) { return; }
       
       // make sure all devices are done with rendering
       context->syncCheckAll();

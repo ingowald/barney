@@ -230,15 +230,18 @@ namespace BARNEY_NS {
         ? renderer.bgColor
         : ((1.0f - t)*vec4f(0.9f, 0.9f, 0.9f,1.f)
            + t *      vec4f(0.15f, 0.25f, .8f,1.f));
+
       if (renderer.bgTexture) {
         float bg_u = ((ix + pixel_u+.5f) / float(fbSize.x-1.f));
         float bg_v = ((iy + pixel_v+.5f) / float(fbSize.y-1.f));
         vec4f v = rtc::tex2D<vec4f>(renderer.bgTexture, bg_u, bg_v);
         bgColor = v;
       }
+
       state.miss.color = (const vec3f &)bgColor;
       state.miss.alpha = bgColor.w;
-      if (1 && ray.dbg()) printf("== spawn ray has bg tex %p bg color %f %f %f %f\n",
+      if (1 && ray.dbg())
+        printf("== spawn ray has bg tex %p bg color %f %f %f %f\n",
                                  (void*)renderer.bgTexture,
                                  bgColor.x,
                                  bgColor.y,
@@ -283,7 +286,7 @@ namespace BARNEY_NS {
               << std::endl;
           std::cout << ss.str();
         }
-        
+
         __rtc_launch(//device
                      device->rtc,
                      //kernel

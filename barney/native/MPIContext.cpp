@@ -43,7 +43,8 @@ namespace BARNEY_NS {
       }
       int myCount = devices.size();
       int allCount = worldComm.allReduceAdd(myCount);
-
+      PRINT(myCount); PRINT(allCount);
+      
       std::vector<WorkerTopo::Device> allDevices(allCount);
       worldComm.allGather(allDevices.data(),
                           devices.data(),
@@ -107,8 +108,9 @@ namespace BARNEY_NS {
       // iw - todo check perf impact of this; check if a allgather and
       // local reduce would be faster
       int lowest_accumID = workers.allReduceMin((int)fb->accumID);
-      if (lowest_accumID == 0 && fb->accumID != 0)
+      if (lowest_accumID == 0 && fb->accumID != 0) {
         fb->resetAccumulation();
+      }
   
       renderTiles(renderers,worlds,camera,fb);
       finalizeTiles(fb);
