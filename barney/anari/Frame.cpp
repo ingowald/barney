@@ -209,23 +209,39 @@ namespace BARNEY_NS {
 
       auto model = m_world->makeCurrent();
 
+      static bool warnedAboutUnmappedDepth = false;
       if (m_lastFrameWasFirstFrame && m_lastFrameChannelTypes.depth != ANARI_UNKNOWN
           && !m_isAltFrame
-          && !m_didMapChannel.depth)
+          && !m_didMapChannel.depth
+          && !warnedAboutUnmappedDepth) {
+        warnedAboutUnmappedDepth = true;
         reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
                       "last frame had a depth buffer request, but never mapped it");
+      }
+      static bool warnedAboutUnmappedPrimID = false;
       if (m_lastFrameWasFirstFrame && m_lastFrameChannelTypes.primID != ANARI_UNKNOWN
-          && !m_didMapChannel.primID)
+          && !m_didMapChannel.primID
+          && !warnedAboutUnmappedPrimID) {
+        warnedAboutUnmappedPrimID = true;
         reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
                       "last frame had a primID buffer request, but never mapped it");
+      }
+      static bool warnedAboutUnmappedObjID = false;
       if (m_lastFrameWasFirstFrame && m_lastFrameChannelTypes.objID != ANARI_UNKNOWN
-          && !m_didMapChannel.objID)
+          && !m_didMapChannel.objID
+          && !warnedAboutUnmappedObjID) {
+        warnedAboutUnmappedObjID = true;
         reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
                       "last frame had a objID buffer request, but never mapped it");
+      }
+      static bool warnedAboutUnmappedInstID = false;
       if (m_lastFrameWasFirstFrame && m_lastFrameChannelTypes.instID != ANARI_UNKNOWN
-          && !m_didMapChannel.instID)
+          && !m_didMapChannel.instID
+          && !warnedAboutUnmappedInstID) {
+        warnedAboutUnmappedInstID = true;
         reportMessage(ANARI_SEVERITY_PERFORMANCE_WARNING,
                       "last frame had a instID buffer request, but never mapped it");
+      }
 
       auto &deferred = state->tether->deferredRenderCall;
       if (state->slot == 0) {
