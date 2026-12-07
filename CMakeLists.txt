@@ -182,35 +182,6 @@ endmacro()
 # ==================================================================
 
 # ------------------------------------------------------------------
-# owl - even if we build only for cpu (where we wouldn't use the owl
-# _library_) we'd still need the owl common classes ... so this
-# _always_ gets included first
-# ------------------------------------------------------------------
-# if (BARNEY_HAVE_CUDA)
-#   set(OWL_CUDA_STATIC ON)
-#   message(" checking ${CMAKE_CURRENT_LIST_DIR}/../optix")
-#   if (EXISTS "${CMAKE_CURRENT_LIST_DIR}/submodules/optix/include/optix.h")
-#     set(OptiX_INSTALL_DIR ${CMAKE_CURRENT_LIST_DIR}/submodules/optix)
-#   elseif (EXISTS "${CMAKE_CURRENT_LIST_DIR}/../optix/include/optix.h")
-#     message(" found ${CMAKE_CURRENT_LIST_DIR}/../optix")
-#     set(OptiX_INSTALL_DIR ${CMAKE_CURRENT_LIST_DIR}/../optix)
-#   else()
-#   endif()
-#   set(OWL_BUILD_VIEWER OFF)
-#   add_subdirectory(submodules/owl EXCLUDE_FROM_ALL)
-#   if ((NOT (DEFINED OWL_VERSION)) OR (${OWL_VERSION} VERSION_LESS ${EXPECTED_OWL_VERSION}))
-#     message(FATAL_ERROR " OWL version is too old. make sure to update your owl submodule")
-# endif()
-# else()
-#   add_library(owl-config INTERFACE)
-#   target_include_directories(owl-config INTERFACE
-#     ${CMAKE_CURRENT_LIST_DIR}/submodules/owl/include
-#   )
-# endif()
-# ------------------------------------------------------------------
-
-
-# ------------------------------------------------------------------
 # cubql
 # ------------------------------------------------------------------
 
