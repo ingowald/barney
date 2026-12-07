@@ -71,6 +71,7 @@ namespace BARNEY_NS {
       rtc.userGeoms.clear();
       rtc.triangleGeoms.clear();
       rtc.volumeGeoms.clear();
+      generatedWholeWaveKernels.clear();
     }
   
     void Group::build()
@@ -85,6 +86,9 @@ namespace BARNEY_NS {
         for (auto geom : geoms) {
           if (!geom) continue;
           geom->build();
+
+          if (geom->wholeWaveKernel)
+            generatedWholeWaveKernels.push_back(geom->wholeWaveKernel);
         }
       
         // now, do our stuff on a per-device basis
@@ -154,6 +158,15 @@ namespace BARNEY_NS {
           for (auto group : volume->generatedGroups) 
             rtc.volumeGroups.push_back(group);
         }
+
+        // ------------------------------------------------------------------
+        // also gather whole-wave kernels from volumes (eg, volumes
+        // whose accel does its own traversal in a cuda kernel rather
+        // than creating any rtc geoms/groups)
+        // ------------------------------------------------------------------
+        for (auto volume : volumes)
+          if (volume && volume->wholeWaveKernel)
+            generatedWholeWaveKernels.push_back(volume->wholeWaveKernel);
       }
     }
 

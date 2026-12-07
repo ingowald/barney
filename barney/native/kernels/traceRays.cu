@@ -59,6 +59,32 @@ namespace BARNEY_NS {
                                       &dd);
         }
       }
+
+      // ------------------------------------------------------------------
+      // now also emit all whole-wave kernels. these have to run
+      // _after_ the trace launch above has completed, since they read
+      // and write the same rays (they clip against, and may shorten,
+      // ray.tMax). note the trace launch may not be on the same stream
+      // as __rtc_launch'ed compute kernels (eg, on optix it runs on
+      // the launch params' own stream), so we have to explicitly sync
+      // first - but only on devices that actually have any whole-wave
+      // kernels to run. also note this has to happen even if the
+      // world has no instance accel (dd.accel==0): a world may
+      // consist only of whole-wave-kernel objects.
+      // ------------------------------------------------------------------
+      for (auto device : devices) {
+        World *world = worlds[device->deviceIdx];
+        if (!world || world->wholeWaveInstances.empty()) continue;
+        
+        int numRays = device->rayQueue->numActive;
+        if (numRays == 0) continue;
+        
+        SetActiveGPU forDuration(device);
+        device->rtc->sync();
+        Ray *d_rays = device->rayQueue->traceAndShadeReadQueue.rays;
+        for (auto &wwi : world->wholeWaveInstances)
+          wwi.second->run(device,wwi.first,d_rays,numRays);
+      }
       
       // ------------------------------------------------------------------
       // ... and sync 'til all are done

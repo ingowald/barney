@@ -14,6 +14,8 @@
 
 namespace BARNEY_NS {
   namespace native {
+
+    struct Group;
     
     struct CutPlanes {
       struct Plane { vec3f N; float d; };

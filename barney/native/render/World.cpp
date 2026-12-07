@@ -337,6 +337,7 @@ namespace BARNEY_NS {
       setInstanceOrientations(instances.xfms);
 
       updateWorldLightsFromInstances();
+      updateWholeWaveInstances();
 
       if (!instanceGroup)
         return;
@@ -348,10 +349,24 @@ namespace BARNEY_NS {
       instanceGroup->refitAccel();
     }
 
+    void World::updateWholeWaveInstances()
+    {
+      wholeWaveInstances.clear();
+      for (int i=0;i<(int)instances.groups.size();i++) {
+        auto group = instances.groups[i].get();
+        if (!group) continue;
+
+        const affine3f &xfm = instances.xfms[i];
+        for (auto wwk : group->generatedWholeWaveKernels)
+          wholeWaveInstances.push_back({xfm,wwk});
+      }
+    }
+    
     void World::build()
     {
       // Keep light extraction identical to transform-only updates.
       updateWorldLightsFromInstances();
+      updateWholeWaveInstances();
       
       std::vector<int>          inputInstIDs;
       std::vector<affine3f>     rtcTransforms;

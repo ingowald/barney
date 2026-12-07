@@ -8,6 +8,7 @@
 #include "native/Object.h"
 #include "native/render/Sampler.h"
 #include "native/render/DeviceWorld.h"
+#include "native/render/WholeWaveIntersectKernel.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -58,6 +59,11 @@ namespace BARNEY_NS {
       void setInstanceAttributes(const std::string &which, const PODData::SP &data);
       void setInstanceMotionDeltas(const affine3f *deltas, int numInstances);
       void updateWorldLightsFromInstances();
+
+      /*! iterate over all instanced groups, and create, for each
+          whole-wave kernel attached to a group, a whole wave kernel
+          instance with the proper transform */
+      void updateWholeWaveInstances();
       void flattenInstancesForDevice(Device *device,
                                      std::vector<rtc::Group *> *rtcGroups,
                                      std::vector<affine3f> &rtcTransforms,
@@ -68,6 +74,9 @@ namespace BARNEY_NS {
         std::vector<affine3f>  xfms;
         std::vector<int>       userIDs;
       } instances;
+      /*! all (transform,kernel) pairs of whole-wave kernels from
+          instanced groups; filled in by updateWholeWaveInstances() */
+      std::vector<WholeWaveInstance> wholeWaveInstances;
       rtc::Group *instanceGroup = 0;
       /*! returns the instance accel, or 0 if this world has no
           instance group (eg, an empty data group on this rank) */
