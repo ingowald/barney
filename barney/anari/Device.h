@@ -129,12 +129,6 @@ namespace BARNEY_NS {
           might use more than one gpu).  */
       int m_cudaDevice = -1;
       int m_dataGroupID = -1;
-      /*! allows the app to say "use as many gpus as you can find", without */
-      // #if BARNEY_MPI
-      //     int m_enable_multiGPU = 0;
-      // #else
-      int m_enable_multiGPU = 1;
-      // #endif
       const std::string deviceType = "default";
       bool hasBeenCommitted = false;
       BarneyDevice *tetherDevice = 0;

@@ -20,8 +20,9 @@ namespace BARNEY_NS {
 
     struct EnvMapLight : public Light {
       typedef std::shared_ptr<EnvMapLight> SP;
-      EnvMapLight(Context *context,
-                  const DevGroup::SP &devices);
+      EnvMapLight(Device *device);
+      // Context *context,
+      //             const DevGroup::SP &devices);
       virtual ~EnvMapLight();
     
       struct DD {
@@ -45,7 +46,7 @@ namespace BARNEY_NS {
         const float        *allCDFs_x = 0;
       };
 
-      DD getDD(Device *device, const affine3f &xfm);
+      DD getDD(const affine3f &xfm);
 
       // ==================================================================
       std::string toString() const override { return "EnvMapLight"; }
@@ -63,14 +64,22 @@ namespace BARNEY_NS {
     private:
       void computeCDFs();
     public: // =========== PLD STUFF ===========
-      struct PLD {
+      // struct PLD {
+      //   rtc::Buffer  *cdf_y = 0;
+      //   rtc::Buffer  *allCDFs_x = 0;
+      
+      //   rtc::ComputeKernel2D *computeWeights_xy;
+      //   rtc::ComputeKernel1D *computeCDFs_doLine;
+      //   rtc::ComputeKernel1D *normalize_cdf_y;
+      // };
+
+      // PLD *getPLD(Device *);
+      // std::vector<PLD> perLogical;
+      struct {
         rtc::Buffer  *cdf_y = 0;
         rtc::Buffer  *allCDFs_x = 0;
-      };
-
-      PLD *getPLD(Device *);
-      std::vector<PLD> perLogical;
-    
+      } rtc;
+      
     public: // =========== parameters ===========
       struct {
         Texture::SP texture;
