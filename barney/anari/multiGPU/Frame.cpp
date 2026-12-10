@@ -43,6 +43,7 @@ namespace BARNEY_NS {
                        uint32_t *height,
                        ANARIDataType *pixelType)
       {
+        deviceState()->commitBuffer.flush();
         const std::string channelString(channel);
         return (void *)anariMapFrame(device->childDevice(0),
                                      (ANARIFrame)children[0],
