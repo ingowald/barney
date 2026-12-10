@@ -66,9 +66,11 @@ target_include_directories(tasking PRIVATE
   ${PROJECT_SOURCE_DIR}//submodules/embree/common
 )
 if (WIN32)
-  target_compile_options(embree_local 
+  # (C++ only: these propagate to everything linking barney, and nvcc
+  # would take '/D...' for input files)
+  target_compile_options(embree_local
     INTERFACE
-    /D__SSE__ /D__SSE2__ /D__SSE3__ /D__SSSE3__ /D__SSE4_1__ /D__SSE4_2__
+    "$<$<COMPILE_LANGUAGE:CXX>:/D__SSE__;/D__SSE2__;/D__SSE3__;/D__SSSE3__;/D__SSE4_1__;/D__SSE4_2__>"
   )
   rtc_library_properties(embree_local)
 elseif(COMPILE_FOR_ARM)
