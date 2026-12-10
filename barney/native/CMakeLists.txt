@@ -212,7 +212,7 @@ target_link_libraries(barney_${backend}_static PUBLIC
 if (BARNEY_MPI)
   target_link_libraries(barney_${backend}_static PUBLIC MPI::MPI_CXX)
 endif()
-if (${backend} STREQUAL "cpu")
+if (${backend} STREQUAL "cpu" OR ${backend} STREQUAL "sycl")
   target_link_libraries(barney_${backend}_static PUBLIC cuBQL_cpu_float3_static)
 else()
   target_link_libraries(barney_${backend}_static PUBLIC cuBQL_cuda_float3_static)

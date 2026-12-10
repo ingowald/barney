@@ -58,6 +58,27 @@ namespace BARNEY_NS {
                                 (const cuBQL::box_t<float,3>*)primBounds,
                                 numPrims,
                                 cuBQL::BuildConfig());
+#elif BARNEY_RTC_SYCL
+      /* build on the host (primBounds is host-accessible shared
+         memory), then move the bvh to device-accessible memory */
+      cuBQL::cpu::spatialMedian(bvh,
+                                (const cuBQL::box_t<float,3>*)primBounds,
+                                numPrims,
+                                cuBQL::BuildConfig());
+      {
+        auto *hostNodes = bvh.nodes;
+        auto *hostPrimIDs = bvh.primIDs;
+        bvh.nodes = (decltype(bvh.nodes))
+          device->rtc->allocMem(bvh.numNodes*sizeof(*hostNodes));
+        device->rtc->copy(bvh.nodes,hostNodes,
+                          bvh.numNodes*sizeof(*hostNodes));
+        bvh.primIDs = (decltype(bvh.primIDs))
+          device->rtc->allocMem(bvh.numPrims*sizeof(*hostPrimIDs));
+        device->rtc->copy(bvh.primIDs,hostPrimIDs,
+                          bvh.numPrims*sizeof(*hostPrimIDs));
+        delete[] hostNodes;
+        delete[] hostPrimIDs;
+      }
 #else
       /*! make sure to have cubql use regular device memory, not async
         mallocs; else we may allocate all memory on the first gpu */

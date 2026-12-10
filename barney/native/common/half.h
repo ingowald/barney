@@ -12,6 +12,9 @@
 #  include "hip/hip_fp16.h"
 #elif defined(__CUDACC__)
 #  include <cuda_fp16.h>
+#elif BARNEY_RTC_SYCL
+/* sycl::half works in both host and device code */
+typedef sycl::half half;
 #else
 #  include "rtcore/cpu/Float16.h"
 typedef float16_t half;

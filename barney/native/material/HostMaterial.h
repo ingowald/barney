@@ -29,6 +29,9 @@ namespace BARNEY_NS {
       struct DD {
 #if RTC_DEVICE_CODE
         inline __rtc_device
+#if BARNEY_RTC_SYCL
+        __attribute__((noinline))
+#endif
         vec4f eval(const HitAttributes &hitData,
                     const Sampler::DD *samplers,
                     bool dbg=false) const;

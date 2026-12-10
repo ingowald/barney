@@ -13,11 +13,9 @@
 namespace BARNEY_NS {
   namespace rtc {
 
-#if BARNEY_EXTERNAL_EMBREE
-    // using namespace embree;
-#else
-    using namespace embree_for_barney;
-#endif
+    // pulls in embree's api namespace, if embree was built with one
+    // (EMBREE_API_NAMESPACE); expands to nothing otherwise
+    RTC_NAMESPACE_USE
     using namespace owl::common;    
     
     // ------------------------------------------------------------------

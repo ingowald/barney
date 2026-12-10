@@ -3,15 +3,60 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # ------------------------------------------------------------------
+# check which compiler(s) we can possibly deal with
+# ------------------------------------------------------------------
+
+# allow to explicitly turn off cuda if target system has some issues with it
+option(BARNEY_ENABLE_CUDA  "ENABLE CUDA as a *language* (not the backend)"  ON)
+option(BARNEY_ENABLE_HIP   "ENABLE HIP as a *language* (not the backend)"  OFF)
+
+include(GNUInstallDirs)
+include(CheckLanguage)
+if (BARNEY_ENABLE_CUDA)
+  check_language(CUDA)
+  if (CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    set(BARNEY_HAVE_CUDA ON)
+    set(CMAKE_CUDA_ARCHITECTURES
+      "${BARNEY_CUDA_ARCHITECTURES_INIT}" CACHE STRING
+      "Which CUDA architecture to build for")
+    set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} --expt-relaxed-constexpr --extended-lambda")
+      set(BARNEY_DEVICE_LANGUAGE CUDA)
+  else()
+    set(BARNEY_HAVE_CUDA OFF)
+    set(BARNEY_DEVICE_LANGUAGE CXX)
+  endif()
+else()
+   set(BARNEY_HAVE_CUDA OFF)
+endif()
+ 
+if (BARNEY_ENABLE_HIP)
+  check_language(HIP)
+  if (CMAKE_HIP_COMPILER)
+    enable_language(HIP)
+    set(BARNEY_DEVICE_LANGUAGE HIP)
+    set(BARNEY_HAVE_HIP ON)
+  else()
+    set(BARNEY_HAVE_HIP OFF)
+    set(BARNEY_DEVICE_LANGUAGE CXX)
+  endif()
+else()
+   set(BARNEY_HAVE_HIP OFF)
+endif()
+
+
+
+# ------------------------------------------------------------------
 # global options
 # ------------------------------------------------------------------
 
 # ----------- enable/disable different devices we can build
 option(BARNEY_BACKEND_CPU    "Build Embree/CPU Backend"    OFF)
-option(BARNEY_BACKEND_CUDA   "Build (native) CUDA Backend" OFF)
-option(BARNEY_BACKEND_OPTIX  "Build OptiX Backend"         ON)
-option(BARNEY_BACKEND_HIP    "Build HIP Backend"           OFF)
+option(BARNEY_BACKEND_CUDA   "Build (native) CUDA Backend" BARNEY_HAVE_CUDA)
+option(BARNEY_BACKEND_OPTIX  "Build OptiX Backend"         BARNEY_HAVE_CUDA)
+option(BARNEY_BACKEND_HIP    "Build HIP Backend"           BARNEY_HAVE_HIP)
 option(BARNEY_BACKEND_HIPRT  "Build HIPRT Backend"         OFF)
+option(BARNEY_BACKEND_SYCL   "Build SYCL Backend (embree on Intel GPUs; requires icpx as CXX compiler)" OFF)
 option(BARNEY_MPI            "Enable MPI Support"          OFF)
 
 option(BARNEY_BUILD_BSDF_TESTS "Build numerical packed BSDF quality tests" OFF)
@@ -19,10 +64,12 @@ option(BARNEY_BUILD_TANGENT_TESTS "Build numerical tangent generation tests" OFF
 option(BARNEY_BUILD_VOLUME_LIGHTING_TESTS "Build volume lighting regression tests" OFF)
 
 if (NOT (BARNEY_BACKEND_CPU OR BARNEY_BACKEND_CUDA 
-         OR BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT))
+         OR BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT
+         OR BARNEY_BACKEND_SYCL))
   message(FATAL_ERROR "No back-end selected, nothing will be built."
                   "Enable CMake options BARNEY_BACKEND_CPU, BARNEY_BACKEND_CUDA, "
-                  "BARNEY_BACKEND_OPTIX, BARNEY_BACKEND_HIP, BARNEY_BACKEND_HIPRT")
+                  "BARNEY_BACKEND_OPTIX, BARNEY_BACKEND_HIP, BARNEY_BACKEND_HIPRT, "
+                  "BARNEY_BACKEND_SYCL")
 endif()
 
 # ------------------------------------------------------------------
@@ -56,8 +103,6 @@ if (CMAKE_BUILD_TYPE)
   set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Release" "Debug" 
     "MinSizeRel" "RelWithDebInfo")
 endif()
-include(GNUInstallDirs)
-include(CheckLanguage)
 
 if (BARNEY_BUILD_BSDF_TESTS OR BARNEY_BUILD_TANGENT_TESTS
     OR BARNEY_BUILD_VOLUME_LIGHTING_TESTS)
@@ -87,16 +132,6 @@ option(BARNEY_AUTO_GENERATE_QUERIES "auto-generate the anari device queries"
 #  find_package(Python3 REQUIRED COMPONENTS Interpreter)
 #endif()
 
-# ==================================================================
-# check if there's any compile language conflicts in the
-# backends. currently we can't build both hip and cuda at the same
-# time (mostly due to this meaning we'd have to build two different
-# versions of cuBQL within the same cmake build dir).
-# ==================================================================
-if ((BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT) AND (BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_CUDA))
-  message(FATAL_ERROR "Cannot enable both HIP and CUDA back-end in the same build directory")
-endif()
-
 if (BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT)
   set(CUBQL_USE_HIP ON)
 elseif ((BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_CUDA))
@@ -116,35 +151,17 @@ mark_as_advanced(BARNEY_PLUGIN_DIRS)
 # not, as CXX.
 # ==================================================================
 
-if (BARNEY_BACKEND_CUDA OR BARNEY_BACKEND_OPTIX)
-  check_language(CUDA)
-  if (CMAKE_CUDA_COMPILER)
-    enable_language(CUDA)
-    set(BARNEY_HAVE_CUDA ON)
-    set(CMAKE_CUDA_ARCHITECTURES
-      "${BARNEY_CUDA_ARCHITECTURES_INIT}" CACHE STRING
-      "Which CUDA architecture to build for")
-    set(CUDA_NVCC_FLAGS "${CUDA_NVCC_FLAGS} --expt-relaxed-constexpr --extended-lambda")
-    set(BARNEY_DEVICE_LANGUAGE CUDA)
-  else()
-    set(BARNEY_HAVE_CUDA OFF)
-    set(BARNEY_DEVICE_LANGUAGE CXX)
-    set(BARNEY_BACKEND_OPTIX OFF)
-    set(BARNEY_BACKEND_CUDA OFF)
-  endif()
-endif()
-
-if (BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT)
-  check_language(HIP)
-  if (CMAKE_HIP_COMPILER)
-    enable_language(HIP)
-    set(BARNEY_DEVICE_LANGUAGE HIP)
-    set(BARNEY_HAVE_HIP ON)
-  else()
-    set(BARNEY_HAVE_HIP OFF)
-    set(BARNEY_DEVICE_LANGUAGE CXX)
-    set(BARNEY_BACKEND_HIP OFF)
-    set(BARNEY_BACKEND_HIPRT OFF)
+# the sycl backend compiles everything (including all .cu files) as
+# single-source sycl c++; that needs a SYCL compiler (Intel oneAPI
+# icpx) as the CXX compiler for the whole build
+if (BARNEY_BACKEND_SYCL)
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-fsycl BARNEY_CXX_COMPILER_SUPPORTS_SYCL)
+  if (NOT BARNEY_CXX_COMPILER_SUPPORTS_SYCL)
+    message(WARNING "#barney: SYCL backend requested, but the CXX compiler "
+      "(${CMAKE_CXX_COMPILER}) does not support -fsycl; disabling the SYCL "
+      "backend. Configure with -DCMAKE_CXX_COMPILER=icpx to enable it.")
+    set(BARNEY_BACKEND_SYCL OFF)
   endif()
 endif()
 
@@ -347,6 +364,7 @@ build_barney(cuda)
 build_barney(optix)
 build_barney(hip)
 build_barney(hiprt)
+build_barney(sycl)
 
 # this installs the MULTI-library (ie, the 'barney' device that
 # internally switches to barney_cuda, barney_optix, etc)

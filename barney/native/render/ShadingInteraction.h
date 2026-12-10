@@ -146,7 +146,9 @@ namespace BARNEY_NS {
     vec3f cartesian(float phi, float sinTheta, float cosTheta)
     {
       float sinPhi, cosPhi;
-#ifdef _WIN32
+#if defined(_WIN32) || BARNEY_RTC_SYCL
+      /* (sycl: glibc's sincosf becomes an llvm intrinsic that the
+         spir-v translator cannot handle) */
       sinPhi = sinf(phi);
       cosPhi = cosf(phi);
 #elif __APPLE__
