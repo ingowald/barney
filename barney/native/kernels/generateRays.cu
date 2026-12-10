@@ -99,9 +99,12 @@ namespace BARNEY_NS {
         = remapImageRegionCoordinate(camera.imageRegion.y,
                                      camera.imageRegion.w,
                                      pixelNDC_v);
-      float aspect = fbSize.x / float(fbSize.y);
       if (camera.type == Camera::PERSPECTIVE) {
         auto &perspective = camera.perspective;
+        const float aspect
+          = perspective.aspect > 0.f
+          ? perspective.aspect
+          : fbSize.x / float(fbSize.y);
         ray.org  = perspective.lens_00;
         vec3f ray_dir
           = perspective.dir_00
