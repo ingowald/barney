@@ -7,7 +7,10 @@
 #include <stdint.h>
 #include <math.h>
 #include <anari/anari.h>
-namespace barney_cuda {
+#ifndef BARNEY_NS
+#include "barneyDeviceConfig.h"
+#endif
+namespace BARNEY_NS {
 static int subtype_hash(const char *str) {
    static const uint32_t table[] = {0x6d6c0014u,0x7a6f0023u,0x6a65003cu,0x0u,0x0u,0x6d6c0051u,0x65640056u,0x746d005au,0x0u,0x0u,0x0u,0x62610076u,0x7761007bu,0x736d009cu,0x736500bbu,0x767500fbu,0x0u,0x757000ffu,0x73720119u,0x6f6e0146u,0x706f0015u,0x64630016u,0x6c6b0017u,0x54530018u,0x75740019u,0x7372001au,0x7675001bu,0x6463001cu,0x7574001du,0x7675001eu,0x7372001fu,0x66650020u,0x65640021u,0x1000022u,0x80000000u,0x6f6e002eu,0x0u,0x0u,0x0u,0x0u,0x0u,0x73720031u,0x0u,0x0u,0x0u,0x6d6c0035u,0x6665002fu,0x1000030u,0x80000001u,0x77760032u,0x66650033u,0x1000034u,0x80000002u,0x6a690036u,0x6f6e0037u,0x65640038u,0x66650039u,0x7372003au,0x100003bu,0x80000003u,0x67660041u,0x0u,0x0u,0x0u,0x73720047u,0x62610042u,0x76750043u,0x6d6c0044u,0x75740045u,0x1000046u,0x80000004u,0x66650048u,0x64630049u,0x7574004au,0x6a69004bu,0x706f004cu,0x6f6e004du,0x6261004eu,0x6d6c004fu,0x1000050u,0x80000005u,0x62610052u,0x74730053u,0x74730054u,0x1000055u,0x80000006u,0x73720057u,0x6a690058u,0x1000059u,0x80000007u,0x62610061u,0x0u,0x0u,0x0u,0x0u,0x0u,0x706f006du,0x68670062u,0x66650063u,0x34310064u,0x45440067u,0x45440069u,0x4544006bu,0x1000068u,0x80000008u,0x100006au,0x80000009u,0x100006cu,0x8000000au,0x7473006eu,0x7675006fu,0x73720070u,0x67660071u,0x62610072u,0x64630073u,0x66650074u,0x1000075u,0x8000000bu,0x75740077u,0x75740078u,0x66650079u,0x100007au,0x8000000cu,0x6f6e0091u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x6a690097u,0x706f0092u,0x77760093u,0x65640094u,0x63620095u,0x1000096u,0x8000000du,0x74730098u,0x6a690099u,0x6a69009au,0x100009bu,0x8000000eu,0x6f6e00a2u,0x0u,0x0u,0x0u,0x0u,0x757400b0u,0x6a6900a3u,0x656400a4u,0x6a6900a5u,0x737200a6u,0x666500a7u,0x646300a8u,0x757400a9u,0x6a6900aau,0x706f00abu,0x6f6e00acu,0x626100adu,0x6d6c00aeu,0x10000afu,0x8000000fu,0x696800b1u,0x706f00b2u,0x686700b3u,0x737200b4u,0x626100b5u,0x717000b6u,0x696800b7u,0x6a6900b8u,0x646300b9u,0x10000bau,0x80000010u,0x737200c9u,0x0u,0x0u,0x7a7900d3u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x6a6900e1u,0x0u,0x0u,0x6a6900e5u,0x747300cau,0x717000cbu,0x666500ccu,0x646300cdu,0x757400ceu,0x6a6900cfu,0x777600d0u,0x666500d1u,0x10000d2u,0x80000011u,0x747300d4u,0x6a6900d5u,0x646300d6u,0x626100d7u,0x6d6c00d8u,0x6d6c00d9u,0x7a7900dau,0x434200dbu,0x626100dcu,0x747300ddu,0x666500deu,0x656400dfu,0x10000e0u,0x80000012u,0x6f6e00e2u,0x757400e3u,0x10000e4u,0x80000013u,0x6f6d00e6u,0x6a6900e8u,0x646300eeu,0x757400e9u,0x6a6900eau,0x777600ebu,0x666500ecu,0x10000edu,0x80000014u,0x6a6900efu,0x717000f0u,0x6d6c00f1u,0x666500f2u,0x656400f3u,0x575600f4u,0x706f00f5u,0x6d6c00f6u,0x767500f7u,0x6e6d00f8u,0x666500f9u,0x10000fau,0x80000015u,0x626100fcu,0x656400fdu,0x10000feu,0x80000016u,0x69680104u,0x0u,0x0u,0x0u,0x73720109u,0x66650105u,0x73720106u,0x66650107u,0x1000108u,0x80000017u,0x7675010au,0x6463010bu,0x7574010cu,0x7675010du,0x7372010eu,0x6665010fu,0x65640110u,0x53520111u,0x66650112u,0x68670113u,0x76750114u,0x6d6c0115u,0x62610116u,0x73720117u,0x1000118u,0x80000018u,0x6a61011au,0x6f6e0123u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x62610140u,0x74730124u,0x67660125u,0x70650126u,0x73720131u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x0u,0x7372013du,0x47460132u,0x76750133u,0x6f6e0134u,0x64630135u,0x75740136u,0x6a690137u,0x706f0138u,0x6f6e0139u,0x3231013au,0x4544013bu,0x100013cu,0x80000019u,0x6e6d013eu,0x100013fu,0x8000001au,0x6f6e0141u,0x68670142u,0x6d6c0143u,0x66650144u,0x1000145u,0x8000001bu,0x74730147u,0x75740148u,0x73720149u,0x7675014au,0x6463014bu,0x7574014cu,0x7675014du,0x7372014eu,0x6665014fu,0x65640150u,0x1000151u,0x8000001cu};
    uint32_t cur = 0x76620000u;
@@ -76,55 +79,6 @@ static int info_hash(const char *str) {
 }
 static const int32_t anari_true = 1;
 static const int32_t anari_false = 0;
-const char ** query_extensions() {
-   static const char *extensions[] = {
-      "ANARI_KHR_SAMPLER_IMAGE1D",
-      "ANARI_KHR_SAMPLER_IMAGE2D",
-      "ANARI_KHR_SAMPLER_IMAGE3D",
-      "ANARI_KHR_CAMERA_PERSPECTIVE",
-      "ANARI_KHR_CAMERA_ORTHOGRAPHIC",
-      "ANARI_KHR_GEOMETRY_CONE",
-      "ANARI_KHR_GEOMETRY_CYLINDER",
-      "ANARI_KHR_GEOMETRY_CURVE",
-      "ANARI_KHR_GEOMETRY_QUAD",
-      "ANARI_KHR_GEOMETRY_SPHERE",
-      "ANARI_KHR_GEOMETRY_TRIANGLE",
-      "ANARI_KHR_INSTANCE_TRANSFORM",
-      "ANARI_KHR_LIGHT_DIRECTIONAL",
-      "ANARI_KHR_LIGHT_HDRI",
-      "ANARI_KHR_LIGHT_POINT",
-      "ANARI_KHR_MATERIAL_MATTE",
-      "ANARI_KHR_MATERIAL_PHYSICALLY_BASED",
-      "ANARI_KHR_SAMPLER_TRANSFORM",
-      "ANARI_KHR_SPATIAL_FIELD_STRUCTURED_REGULAR",
-      "ANARI_KHR_SPATIAL_FIELD_UNSTRUCTURED",
-      "ANARI_KHR_VOLUME_TRANSFER_FUNCTION1D",
-      "ANARI_KHR_CAMERA_DEPTH_OF_FIELD",
-      "ANARI_KHR_DEVICE_SYNCHRONIZATION",
-      "ANARI_KHR_FRAME_ACCUMULATION",
-      "ANARI_KHR_FRAME_CHANNEL_PRIMITIVE_ID",
-      "ANARI_KHR_FRAME_CHANNEL_OBJECT_ID",
-      "ANARI_KHR_FRAME_CHANNEL_INSTANCE_ID",
-      "ANARI_KHR_FRAME_CHANNEL_NORMAL",
-      "ANARI_KHR_RENDERER_AMBIENT_LIGHT",
-      "ANARI_KHR_RENDERER_BACKGROUND_COLOR",
-      "ANARI_KHR_RENDERER_BACKGROUND_IMAGE",
-      "ANARI_KHR_SAMPLER_IMAGExD_CLAMP_TO_BORDER",
-      "ANARI_KHR_CAMERA_OMNIDIRECTIONAL",
-      "ANARI_KHR_GEOMETRY_ISOSURFACE",
-      "ANARI_KHR_LIGHT_QUAD",
-      "ANARI_KHR_RENDERER_DENOISE",
-      "ANARI_KHR_SAMPLER_PRIMITIVE",
-      "ANARI_KHR_SPATIAL_FIELD_NANOVDB",
-      "ANARI_NV_FRAME_BUFFERS_CUDA",
-      "ANARI_BN_FRAME_CHANNEL_MOTION",
-      "ANARI_BN_SPATIAL_FIELD_BLOCK_STRUCTURED",
-      "ANARI_BN_VOLUME_PRINCIPLED",
-      "ANARI_BN_VOLUME_TRANSFER_FUNCTION1D",
-      0
-   };
-   return extensions;
-}
 const char ** query_object_types(ANARIDataType type) {
    switch(type) {
       case ANARI_RENDERER:
@@ -2735,7 +2689,7 @@ static const void * ANARI_FRAME_channel_motion_info(ANARIDataType paramType, int
             static const char *extension = "BN_FRAME_CHANNEL_MOTION";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 39;
+            static const int32_t value = 38;
             return &value;
          }
       default: return nullptr;
@@ -11216,7 +11170,7 @@ static const void * ANARI_VOLUME_transferFunction1D_anisotropy_info(ANARIDataTyp
             static const char *extension = "BN_VOLUME_TRANSFER_FUNCTION1D";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 42;
+            static const int32_t value = 41;
             return &value;
          }
       default: return nullptr;
@@ -11262,7 +11216,7 @@ static const void * ANARI_VOLUME_transferFunction1D_scatteringAlbedo_info(ANARID
             static const char *extension = "BN_VOLUME_TRANSFER_FUNCTION1D";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 42;
+            static const int32_t value = 41;
             return &value;
          }
       default: return nullptr;
@@ -12593,7 +12547,7 @@ static const void * ANARI_SPATIAL_FIELD_blockStructured_name_info(ANARIDataType 
             static const char *extension = "BN_SPATIAL_FIELD_BLOCK_STRUCTURED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 40;
+            static const int32_t value = 39;
             return &value;
          }
       default: return nullptr;
@@ -12625,7 +12579,7 @@ static const void * ANARI_SPATIAL_FIELD_blockStructured_block_origin_info(ANARID
             static const char *extension = "BN_SPATIAL_FIELD_BLOCK_STRUCTURED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 40;
+            static const int32_t value = 39;
             return &value;
          }
       default: return nullptr;
@@ -12657,7 +12611,7 @@ static const void * ANARI_SPATIAL_FIELD_blockStructured_block_dimensions_info(AN
             static const char *extension = "BN_SPATIAL_FIELD_BLOCK_STRUCTURED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 40;
+            static const int32_t value = 39;
             return &value;
          }
       default: return nullptr;
@@ -12689,7 +12643,7 @@ static const void * ANARI_SPATIAL_FIELD_blockStructured_block_level_info(ANARIDa
             static const char *extension = "BN_SPATIAL_FIELD_BLOCK_STRUCTURED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 40;
+            static const int32_t value = 39;
             return &value;
          }
       default: return nullptr;
@@ -12721,7 +12675,7 @@ static const void * ANARI_SPATIAL_FIELD_blockStructured_data_info(ANARIDataType 
             static const char *extension = "BN_SPATIAL_FIELD_BLOCK_STRUCTURED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 40;
+            static const int32_t value = 39;
             return &value;
          }
       default: return nullptr;
@@ -12762,7 +12716,7 @@ static const void * ANARI_VOLUME_principledVolume_name_info(ANARIDataType paramT
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -12794,7 +12748,7 @@ static const void * ANARI_VOLUME_principledVolume_visible_info(ANARIDataType par
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -12819,7 +12773,7 @@ static const void * ANARI_VOLUME_principledVolume_value_info(ANARIDataType param
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -12851,7 +12805,7 @@ static const void * ANARI_VOLUME_principledVolume_valueRange_info(ANARIDataType 
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -12883,7 +12837,7 @@ static const void * ANARI_VOLUME_principledVolume_unitDistance_info(ANARIDataTyp
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -12922,7 +12876,7 @@ static const void * ANARI_VOLUME_principledVolume_color_info(ANARIDataType param
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -12961,7 +12915,7 @@ static const void * ANARI_VOLUME_principledVolume_opacity_info(ANARIDataType par
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -13007,7 +12961,7 @@ static const void * ANARI_VOLUME_principledVolume_anisotropy_info(ANARIDataType 
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -13039,7 +12993,7 @@ static const void * ANARI_VOLUME_principledVolume_emissionStrength_info(ANARIDat
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -13071,7 +13025,7 @@ static const void * ANARI_VOLUME_principledVolume_emissionMap_info(ANARIDataType
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 41;
+            static const int32_t value = 40;
             return &value;
          }
       default: return nullptr;
@@ -13336,7 +13290,6 @@ static const void * ANARI_RENDERER_default_info(int infoName, ANARIDataType info
                "ANARI_KHR_RENDERER_DENOISE",
                "ANARI_KHR_SAMPLER_PRIMITIVE",
                "ANARI_KHR_SPATIAL_FIELD_NANOVDB",
-               "ANARI_NV_FRAME_BUFFERS_CUDA",
                "ANARI_BN_FRAME_CHANNEL_MOTION",
                "ANARI_BN_SPATIAL_FIELD_BLOCK_STRUCTURED",
                "ANARI_BN_VOLUME_PRINCIPLED",
@@ -13608,7 +13561,6 @@ static const void * ANARI_DEVICE_info(int infoName, ANARIDataType infoType) {
                "ANARI_KHR_RENDERER_DENOISE",
                "ANARI_KHR_SAMPLER_PRIMITIVE",
                "ANARI_KHR_SPATIAL_FIELD_NANOVDB",
-               "ANARI_NV_FRAME_BUFFERS_CUDA",
                "ANARI_BN_FRAME_CHANNEL_MOTION",
                "ANARI_BN_SPATIAL_FIELD_BLOCK_STRUCTURED",
                "ANARI_BN_VOLUME_PRINCIPLED",
@@ -14837,7 +14789,7 @@ static const void * ANARI_SPATIAL_FIELD_blockStructured_info(int infoName, ANARI
             static const char *extension = "BN_SPATIAL_FIELD_BLOCK_STRUCTURED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int value = 40;
+            static const int value = 39;
             return &value;
          } else {
             return nullptr;
@@ -14879,7 +14831,7 @@ static const void * ANARI_VOLUME_principledVolume_info(int infoName, ANARIDataTy
             static const char *extension = "BN_VOLUME_PRINCIPLED";
             return extension;
          } else if(infoType == ANARI_INT32) {
-            static const int value = 41;
+            static const int value = 40;
             return &value;
          } else {
             return nullptr;
