@@ -357,19 +357,23 @@ namespace BARNEY_NS {
     {
       if (!appMemory) return;
 
-      if (!isOwner) {
+      if (!isOwner || accumID == 0) {
         // iw 'in theory' apps shoudln't even call map on any rank other
         // thank rank 0, but if they do, let's report them valid black,
         // zero-opacity, depth-infinity frame in case the app wants to
         // do compositing with that.
+        //
+        // Same if nothing has been rendered (since the last resize or
+        // accum reset): the linear/denoiser buffers have never been
+        // filled by finalizeFrame(), and running the denoiser on them
+        // fails (accumID-1 underflows the fade-out blend factor).
         int numPixels = this->numPixels.x * this->numPixels.y;
         if (channel == BN_FB_DEPTH) {
           for (int i=0;i<numPixels;i++)
             ((float*)appMemory)[i] = BARNEY_INF;
           return;
         }
-        if (channel == BN_FB_DEPTH ||
-            channel == BN_FB_PRIMID ||
+        if (channel == BN_FB_PRIMID ||
             channel == BN_FB_INSTID ||
             channel == BN_FB_OBJID) {
           for (int i=0;i<numPixels;i++)
@@ -381,9 +385,21 @@ namespace BARNEY_NS {
             ((vec4f*)appMemory)[i] = vec4f(0.f,0.f,0.f,0.f);
           return;
         }
-        if (channel == BN_FB_COLOR && requestedFormat == BN_UFIXED8_RGBA) {
+        if (channel == BN_FB_COLOR &&
+            (requestedFormat == BN_UFIXED8_RGBA ||
+             requestedFormat == BN_UFIXED8_RGBA_SRGB)) {
           for (int i=0;i<numPixels;i++)
             ((uint32_t*)appMemory)[i] = 0x00000000;
+          return;
+        }
+        if (channel == BN_FB_NORMAL) {
+          for (int i=0;i<numPixels;i++)
+            ((vec3f*)appMemory)[i] = vec3f(0.f);
+          return;
+        }
+        if (channel == BN_FB_MOTION) {
+          for (int i=0;i<numPixels;i++)
+            ((vec2f*)appMemory)[i] = vec2f(0.f);
           return;
         }
         return;
