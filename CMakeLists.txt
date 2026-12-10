@@ -13,6 +13,10 @@ option(BARNEY_BACKEND_OPTIX  "Build OptiX Backend"         ON)
 option(BARNEY_BACKEND_HIP    "Build HIP Backend"           OFF)
 option(BARNEY_BACKEND_HIPRT  "Build HIPRT Backend"         OFF)
 option(BARNEY_MPI            "Enable MPI Support"          OFF)
+# by default the CPU backend builds embree from submodules/embree
+# (statically, in its own namespace); this uses an installed embree
+# (>= 4.4) instead
+option(BARNEY_USE_SYSTEM_EMBREE "Use system embree for the CPU backend" OFF)
 
 option(BARNEY_BUILD_BSDF_TESTS "Build numerical packed BSDF quality tests" OFF)
 option(BARNEY_BUILD_TANGENT_TESTS "Build numerical tangent generation tests" OFF)
