@@ -2,12 +2,12 @@
 // CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "anari/multiGPU/Object.h"
+#include "anari/autoReplicate/Object.h"
 #include <stdexcept>
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
       Proxy::Proxy(Device *device, std::vector<ANARIObject> children)
         : device(device),
@@ -28,8 +28,8 @@ namespace BARNEY_NS {
         Proxy *proxy = dynamic_cast<Proxy *>(object);
         if (!proxy)
           throw std::runtime_error
-            ("#banari.multiGPU: object parameter that was not created "
-             "on a multiGPU device");
+            ("#banari.autoReplicate: object parameter that was not created "
+             "on an autoReplicate device");
         return proxy->children[slot];
       }
 
@@ -52,7 +52,7 @@ namespace BARNEY_NS {
               anariSetParameter(dev,child,name.c_str(),type,s.c_str());
             } else if (type == ANARI_STRING_LIST) {
               self->reportMessage(ANARI_SEVERITY_WARNING,
-                                  "#banari.multiGPU: ignoring string-list "
+                                  "#banari.autoReplicate: ignoring string-list "
                                   "parameter '%s'",name.c_str());
             } else {
               /* this includes pointers and callbacks: children live

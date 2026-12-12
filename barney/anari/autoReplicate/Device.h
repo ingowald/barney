@@ -10,7 +10,7 @@
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
       /*! an anari device that uses multiple GPUs by "tethering" one
           regular barney device per GPU (each of which only ever uses
@@ -28,7 +28,7 @@ namespace BARNEY_NS {
           mapping a frame maps the first GPU's child frame. */
       struct Device : public BARNEY_LIBRARY_NAME::BarneyBaseDevice
       {
-        Device(ANARILibrary library, const std::string &subType = "multiGPU");
+        Device(ANARILibrary library, const std::string &subType = "autoReplicate");
         ~Device() override;
 
         // Data Arrays ////////////////////////////////////////////////////

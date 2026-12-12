@@ -4,14 +4,14 @@
 
 #pragma once
 
-#include "anari/multiGPU/Object.h"
+#include "anari/autoReplicate/Object.h"
 #include "helium/BaseFrame.h"
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
-      /*! a frame on a multiGPU device. rendering renders each GPU's
+      /*! a frame on an autoReplicate device. rendering renders each GPU's
           child frame, in slot order (the tethered barney devices
           defer the actual render until the last slot's render call,
           and then render all slots together); the frame's content

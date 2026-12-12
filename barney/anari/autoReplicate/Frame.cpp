@@ -2,11 +2,11 @@
 // CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "anari/multiGPU/Frame.h"
+#include "anari/autoReplicate/Frame.h"
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
       Frame::Frame(Device *device)
         : helium::BaseFrame(device->state()),

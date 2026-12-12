@@ -3,17 +3,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "barneyDeviceConfig.h"
-#include "anari/multiGPU/Device.h"
-#include "anari/multiGPU/Object.h"
-#include "anari/multiGPU/Array.h"
-#include "anari/multiGPU/Frame.h"
+#include "anari/autoReplicate/Device.h"
+#include "anari/autoReplicate/Object.h"
+#include "anari/autoReplicate/Array.h"
+#include "anari/autoReplicate/Frame.h"
 #include "native/include/barney.h"
+#include "anari/Extensions.h"
 #include "generated_queries.h"
 #include <stdexcept>
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
       Device::Device(ANARILibrary library, const std::string &subType)
         : BARNEY_LIBRARY_NAME::BarneyBaseDevice(library),
@@ -64,7 +65,7 @@ namespace BARNEY_NS {
 
         int numPhysical = bnPhysicalDeviceCount();
         if (numPhysical < 1)
-          throw std::runtime_error("#banari.multiGPU: no GPUs found");
+          throw std::runtime_error("#banari.autoReplicate: no GPUs found");
         int numToUse
           = m_numGPUsRequested > 0
           ? std::min(m_numGPUsRequested,numPhysical)
@@ -73,7 +74,7 @@ namespace BARNEY_NS {
         for (int slot=0;slot<numToUse;slot++) {
           ANARIDevice child = anariNewDevice(library,"default");
           if (!child)
-            throw std::runtime_error("#banari.multiGPU: could not create "
+            throw std::runtime_error("#banari.autoReplicate: could not create "
                                      "per-GPU barney device");
           m_childDevices.push_back(child);
         }
@@ -139,7 +140,7 @@ namespace BARNEY_NS {
           case ANARI_FRAME:
             children[slot] = anariNewFrame(dev); break;
           default:
-            throw std::runtime_error("#banari.multiGPU: cannot create child "
+            throw std::runtime_error("#banari.autoReplicate: cannot create child "
                                      "objects of type "
                                      +std::string(::anari::toString(type)));
           }
@@ -303,7 +304,16 @@ namespace BARNEY_NS {
 
       const char **Device::extensions()
       {
-        return BARNEY_NS::query_extensions();
+        /* not derived from BarneyDevice: the autoReplicate device
+           supports the regular extensions except for
+           BN_TETHERED_MULTI_GPU */
+        static std::vector<const char *> list = [] {
+          std::vector<const char *> list = commonExtensions();
+          if (backendIsCUDA)
+            list.push_back("ANARI_NV_FRAME_BUFFERS_CUDA");
+          return nullTerminated(list);
+        }();
+        return list.data();
       }
 
     }

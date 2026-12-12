@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "anari/multiGPU/Object.h"
+#include "anari/autoReplicate/Object.h"
 #include <helium/array/Array1D.h>
 #include <helium/array/Array2D.h>
 #include <helium/array/Array3D.h>
@@ -12,9 +12,9 @@
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
-      /*! a (non-object) data array on a multiGPU device. each GPU gets
+      /*! a (non-object) data array on an autoReplicate device. each GPU gets
           a (device-managed) copy of this array of the same capacity;
           the array's content gets copied into those whenever the app
           creates the array with app memory, or unmaps it */
@@ -41,7 +41,7 @@ namespace BARNEY_NS {
       using Array2D = DataArray<helium::Array2D,helium::Array2DMemoryDescriptor>;
       using Array3D = DataArray<helium::Array3D,helium::Array3DMemoryDescriptor>;
 
-      /*! an array of objects on a multiGPU device. each GPU gets an
+      /*! an array of objects on an autoReplicate device. each GPU gets an
           array of the same capacity, whose handles are the respective
           GPU's child objects of the handles in this array */
       struct ObjectArray : public helium::ObjectArray, public Proxy

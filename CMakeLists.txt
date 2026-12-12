@@ -82,14 +82,7 @@ set(CMAKE_CUDA_VISIBILITY_PRESET hidden)
 # barney's own cmake modules (e.g. Findhiprt.cmake for the HIPRT backend)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-find_package(anari 0.15.0 COMPONENTS code_gen)
-
-find_package(Python3 COMPONENTS Interpreter)
-option(BARNEY_AUTO_GENERATE_QUERIES "auto-generate the anari device queries"
-  ${Python3_FOUND})
-#if (BARNEY_AUTO_GENERATE_QUERIES)
-#  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-#endif()
+find_package(anari 0.15.0)
 
 # ==================================================================
 # check if there's any compile language conflicts in the
