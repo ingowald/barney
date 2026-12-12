@@ -26,7 +26,7 @@ hand. This document is the guide for doing that.
 | | |
 |---|---|
 | Upstream branch | `iw/kill-multi-rtc` |
-| **Last upstream commit that is ported** | `8ec86bf8` ("lights: add spot and ring lights") |
+| **Last upstream commit that is ported** | `0100cb9c` ("Merge branch 'iw/kill-multi-rtc'...") |
 
 Update the commit above whenever newer upstream changes have been ported. It is
 the starting point for the next port.
@@ -92,7 +92,7 @@ Compare to `git submodule status submodules/vulkanite` if in doubt.
 ### 1. Merge, and see what changed
 
 ```sh
-SYNC=8ec86bf8      # from the table above
+SYNC=0100cb9c      # from the table above
 git fetch origin
 git log --oneline $SYNC..origin/iw/kill-multi-rtc
 git merge origin/iw/kill-multi-rtc
