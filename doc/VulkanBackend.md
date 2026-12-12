@@ -39,27 +39,44 @@ is always the one that belongs to this version of barney:
 | | |
 |---|---|
 | Repository | https://github.com/vulkanite/vulkanite |
-| **Branch** | `iw/device-local-buffers` |
-| **Commit** | `817103a` ("put device buffers into device memory; add host pinned buffers") |
+| **Branch** | **`iw/barney`** |
+| **Commit** | `2a6afb9` (merge of `fix/launch-compute-prime` and `iw/device-local-buffers`) |
 | Version | 0.8.0 (that is also what `main` calls itself, so the number does not tell them apart) |
 | Based on | `main` at `4e0a320` |
 
+**`iw/barney` is the one vulkanite branch that barney uses.** Every change to
+vulkanite that barney needs goes onto that branch (directly, or by merging a
+topic branch into it), and the submodule always points at a commit on it. Do
+not point the submodule at any other vulkanite branch. When several machines
+or people work on this backend, each of them pushes their vulkanite changes to
+`iw/barney`, and pulls it before changing vulkanite.
+
 What barney needs from that branch that is not in `main`:
 
-- `vknDeviceBufferCreate()` creates buffers in device memory. In `main` these
-  are in system memory, which makes rendering up to 95x slower, and launches so
-  slow that the driver can abort them ("device lost") if the GPU is also busy
-  with something else.
-- `vknHostPinnedBufferCreate()`, for reading results back to the host.
+- From `iw/device-local-buffers`: `vknDeviceBufferCreate()` creates buffers in
+  device memory. In `main` these are in system memory, which makes rendering
+  up to 95x slower, and launches so slow that the driver can abort them. On AMD
+  (amdgpu/RADV) that happens even when the GPU is not shared: acceleration
+  structure builds of scenes with a few million triangles, and the macro cell
+  build of large unstructured meshes, take longer than the kernel driver's GPU
+  hang timeout, which resets the GPU ("device lost").
+- From `iw/device-local-buffers`: `vknHostPinnedBufferCreate()`, for reading
+  results back to the host.
+- From `fix/launch-compute-prime`: compute kernels have their own pipeline
+  layout and descriptors. In `main` (and in `iw/device-local-buffers` alone)
+  each new compute kernel destroys the descriptor set layout that all earlier
+  ones still use, which the validation layer reports for every launch
+  (`VUID-vkCmdBindPipeline-pipeline-parameter`, `VUID-vkFreeDescriptorSets-*`).
+  That is undefined behavior, even though the images it renders are right.
 
-Once that branch got merged, change the submodule to `main`.
+Once all of that got merged into `main`, change the submodule to `main`.
 
 `BARNEY_USE_SYSTEM_VULKANITE=ON` uses an installed vulkanite instead, for
 developing vulkanite itself. That has to be one with the changes above; cmake
 checks for that.
 
-To change vulkanite: commit to a branch in the vulkanite repository and push
-that, then in barney
+To change vulkanite: commit to (or merge into) `iw/barney` in the vulkanite
+repository and push that, then in barney
 
 ```sh
 git submodule update --remote submodules/vulkanite   # latest of its branch

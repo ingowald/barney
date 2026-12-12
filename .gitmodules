@@ -13,4 +13,4 @@
 [submodule "submodules/vulkanite"]
 	path = submodules/vulkanite
 	url = https://github.com/vulkanite/vulkanite
-	branch = iw/device-local-buffers
+	branch = iw/barney
