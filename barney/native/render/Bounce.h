@@ -138,9 +138,12 @@ inline __rtc_device void bounce(const World::DD &world,
     return;
   }
   if (missed) {
+    // Only primary rays ever see the background, and an explicitly
+    // specified one takes precedence over the env map.
     fragment
       = (generation == 0)
-      ? (world.envMapLight.texture
+      ? (world.envMapLight.texture && world.envMapLight.visible
+         && !renderer.bgSpecified
          ? radianceFromEnv(world, renderer, ray)
          : state.miss.color)
       : state.throughput * radianceFromEnv(world, renderer, ray)

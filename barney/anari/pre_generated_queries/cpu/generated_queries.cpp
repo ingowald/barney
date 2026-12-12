@@ -126,6 +126,11 @@ const char ** query_extensions() {
 }
 const char ** query_object_types(ANARIDataType type) {
    switch(type) {
+      case ANARI_LIGHT:
+      {
+         static const char *ANARI_LIGHT_subtypes[] = {"hdri", "directional", "point", "quad", 0};
+         return ANARI_LIGHT_subtypes;
+      }
       case ANARI_RENDERER:
       {
          static const char *ANARI_RENDERER_subtypes[] = {"default", 0};
@@ -156,11 +161,6 @@ const char ** query_object_types(ANARIDataType type) {
          static const char *ANARI_INSTANCE_subtypes[] = {"transform", 0};
          return ANARI_INSTANCE_subtypes;
       }
-      case ANARI_LIGHT:
-      {
-         static const char *ANARI_LIGHT_subtypes[] = {"directional", "hdri", "point", "quad", 0};
-         return ANARI_LIGHT_subtypes;
-      }
       case ANARI_SPATIAL_FIELD:
       {
          static const char *ANARI_SPATIAL_FIELD_subtypes[] = {"structuredRegular", "unstructured", "nanovdb", "blockStructured", 0};
@@ -176,6 +176,302 @@ const char ** query_object_types(ANARIDataType type) {
          static const char *none_subtypes[] = {0};
          return none_subtypes;
       }
+   }
+}
+static const void * ANARI_LIGHT_hdri_visible_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 1: // default
+         if(paramType == ANARI_BOOL && infoType == ANARI_BOOL) {
+            static const int8_t default_value[1] = {INT8_C(1)};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "whether the light can be directly seen; a background set on the renderer takes precedence for primary rays";
+            return description;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_name_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "optional object name";
+            return description;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_color_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 1: // default
+         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
+            static const float default_value[3] = {1.000000f, 1.000000f, 1.000000f};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 11: // use
+         if(infoType == ANARI_STRING) {
+            return "color";
+         } else {
+            return nullptr;
+         }
+      case 2: // minimum
+         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
+            static const float default_value[3] = {0.000000f, 0.000000f, 0.000000f};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 3: // maximum
+         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
+            static const float default_value[3] = {1.000000f, 1.000000f, 1.000000f};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "color of the light";
+            return description;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_up_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 1: // default
+         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
+            static const float default_value[3] = {0.000000f, 0.000000f, 1.000000f};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "up direction of the light in world space";
+            return description;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_direction_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 1: // default
+         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
+            static const float default_value[3] = {1.000000f, 0.000000f, 0.000000f};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 11: // use
+         if(infoType == ANARI_STRING) {
+            return "direction";
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "direction to which the center of the texture is mapped";
+            return description;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_radiance_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "the amount of light emitted by a point on the light source in a direction in W/sr/m^2";
+            return description;
+         }
+      case 5: // elementType
+         if(infoType == ANARI_DATA_TYPE_LIST) {
+            static const ANARIDataType values[] = {ANARI_FLOAT32_VEC3, ANARI_UNKNOWN};
+            return values;
+         } else {
+            return nullptr;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_layout_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 1: // default
+         if(paramType == ANARI_STRING && infoType == ANARI_STRING) {
+            static const char *default_value = "equirectangular";
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "radiance image layout";
+            return description;
+         }
+      case 6: // value
+         if(paramType == ANARI_STRING && infoType == ANARI_STRING_LIST) {
+            static const char *values[] = {"equirectangular", nullptr};
+            return values;
+         } else {
+            return nullptr;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_scale_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   (void)paramType;
+   switch(infoName) {
+      case 0: // required
+         if(infoType == ANARI_BOOL) {
+            return &anari_false;
+         } else {
+            return nullptr;
+         }
+      case 1: // default
+         if(paramType == ANARI_FLOAT32 && infoType == ANARI_FLOAT32) {
+            static const float default_value[1] = {1.000000f};
+            return default_value;
+         } else {
+            return nullptr;
+         }
+      case 4: // description
+         {
+            static const char *description = "scale factor for radiance";
+            return description;
+         }
+      case 7: // sourceExtension
+         if(infoType == ANARI_STRING) {
+            static const char *extension = "KHR_LIGHT_HDRI";
+            return extension;
+         } else if(infoType == ANARI_INT32) {
+            static const int32_t value = 13;
+            return &value;
+         }
+      default: return nullptr;
+   }
+}
+static const void * ANARI_LIGHT_hdri_param_info(const char *paramName, ANARIDataType paramType, int infoName, ANARIDataType infoType) {
+   switch(param_hash(paramName)) {
+      case 147:
+         return ANARI_LIGHT_hdri_visible_info(paramType, infoName, infoType);
+      case 87:
+         return ANARI_LIGHT_hdri_name_info(paramType, infoName, infoType);
+      case 38:
+         return ANARI_LIGHT_hdri_color_info(paramType, infoName, infoType);
+      case 132:
+         return ANARI_LIGHT_hdri_up_info(paramType, infoName, infoType);
+      case 43:
+         return ANARI_LIGHT_hdri_direction_info(paramType, infoName, infoType);
+      case 105:
+         return ANARI_LIGHT_hdri_radiance_info(paramType, infoName, infoType);
+      case 82:
+         return ANARI_LIGHT_hdri_layout_info(paramType, infoName, infoType);
+      case 110:
+         return ANARI_LIGHT_hdri_scale_info(paramType, infoName, infoType);
+      default:
+         return nullptr;
    }
 }
 static const void * ANARI_RENDERER_default_pixelSamples_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
@@ -8672,276 +8968,6 @@ static const void * ANARI_LIGHT_directional_param_info(const char *paramName, AN
          return nullptr;
    }
 }
-static const void * ANARI_LIGHT_hdri_name_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "optional object name";
-            return description;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_color_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 1: // default
-         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
-            static const float default_value[3] = {1.000000f, 1.000000f, 1.000000f};
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 11: // use
-         if(infoType == ANARI_STRING) {
-            return "color";
-         } else {
-            return nullptr;
-         }
-      case 2: // minimum
-         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
-            static const float default_value[3] = {0.000000f, 0.000000f, 0.000000f};
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 3: // maximum
-         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
-            static const float default_value[3] = {1.000000f, 1.000000f, 1.000000f};
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "color of the light";
-            return description;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_up_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 1: // default
-         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
-            static const float default_value[3] = {0.000000f, 0.000000f, 1.000000f};
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "up direction of the light in world space";
-            return description;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_direction_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 1: // default
-         if(paramType == ANARI_FLOAT32_VEC3 && infoType == ANARI_FLOAT32_VEC3) {
-            static const float default_value[3] = {1.000000f, 0.000000f, 0.000000f};
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 11: // use
-         if(infoType == ANARI_STRING) {
-            return "direction";
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "direction to which the center of the texture is mapped";
-            return description;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_radiance_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "the amount of light emitted by a point on the light source in a direction in W/sr/m^2";
-            return description;
-         }
-      case 5: // elementType
-         if(infoType == ANARI_DATA_TYPE_LIST) {
-            static const ANARIDataType values[] = {ANARI_FLOAT32_VEC3, ANARI_UNKNOWN};
-            return values;
-         } else {
-            return nullptr;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_layout_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 1: // default
-         if(paramType == ANARI_STRING && infoType == ANARI_STRING) {
-            static const char *default_value = "equirectangular";
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "radiance image layout";
-            return description;
-         }
-      case 6: // value
-         if(paramType == ANARI_STRING && infoType == ANARI_STRING_LIST) {
-            static const char *values[] = {"equirectangular", nullptr};
-            return values;
-         } else {
-            return nullptr;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_scale_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   (void)paramType;
-   switch(infoName) {
-      case 0: // required
-         if(infoType == ANARI_BOOL) {
-            return &anari_false;
-         } else {
-            return nullptr;
-         }
-      case 1: // default
-         if(paramType == ANARI_FLOAT32 && infoType == ANARI_FLOAT32) {
-            static const float default_value[1] = {1.000000f};
-            return default_value;
-         } else {
-            return nullptr;
-         }
-      case 4: // description
-         {
-            static const char *description = "scale factor for radiance";
-            return description;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int32_t value = 13;
-            return &value;
-         }
-      default: return nullptr;
-   }
-}
-static const void * ANARI_LIGHT_hdri_param_info(const char *paramName, ANARIDataType paramType, int infoName, ANARIDataType infoType) {
-   switch(param_hash(paramName)) {
-      case 87:
-         return ANARI_LIGHT_hdri_name_info(paramType, infoName, infoType);
-      case 38:
-         return ANARI_LIGHT_hdri_color_info(paramType, infoName, infoType);
-      case 132:
-         return ANARI_LIGHT_hdri_up_info(paramType, infoName, infoType);
-      case 43:
-         return ANARI_LIGHT_hdri_direction_info(paramType, infoName, infoType);
-      case 105:
-         return ANARI_LIGHT_hdri_radiance_info(paramType, infoName, infoType);
-      case 82:
-         return ANARI_LIGHT_hdri_layout_info(paramType, infoName, infoType);
-      case 110:
-         return ANARI_LIGHT_hdri_scale_info(paramType, infoName, infoType);
-      default:
-         return nullptr;
-   }
-}
 static const void * ANARI_LIGHT_point_name_info(ANARIDataType paramType, int infoName, ANARIDataType infoType) {
    (void)paramType;
    switch(infoName) {
@@ -13146,10 +13172,10 @@ static const void * ANARI_INSTANCE_param_info(const char *subtype, const char *p
 }
 static const void * ANARI_LIGHT_param_info(const char *subtype, const char *paramName, ANARIDataType paramType, int infoName, ANARIDataType infoType) {
    switch(subtype_hash(subtype)) {
-      case 5:
-         return ANARI_LIGHT_directional_param_info(paramName, paramType, infoName, infoType);
       case 7:
          return ANARI_LIGHT_hdri_param_info(paramName, paramType, infoName, infoType);
+      case 5:
+         return ANARI_LIGHT_directional_param_info(paramName, paramType, infoName, infoType);
       case 19:
          return ANARI_LIGHT_point_param_info(paramName, paramType, infoName, infoType);
       case 22:
@@ -13263,6 +13289,33 @@ const void * query_param_info_enum(ANARIDataType type, const char *subtype, cons
 const void * query_param_info(ANARIDataType type, const char *subtype, const char *paramName, ANARIDataType paramType, const char *infoNameString, ANARIDataType infoType) {
    int infoName = info_hash(infoNameString);
    return query_param_info_enum(type, subtype, paramName, paramType, infoName, infoType);
+}
+static const void * ANARI_LIGHT_hdri_info(int infoName, ANARIDataType infoType) {
+   switch(infoName) {
+      case 4: // description
+         {
+            static const char *description = "hdri light object";
+            return description;
+         }
+      case 9: // parameter
+         if(infoType == ANARI_PARAMETER_LIST) {
+            static const ANARIParameter parameters[] = {
+               {"visible", ANARI_BOOL},
+               {"name", ANARI_STRING},
+               {"color", ANARI_FLOAT32_VEC3},
+               {"up", ANARI_FLOAT32_VEC3},
+               {"direction", ANARI_FLOAT32_VEC3},
+               {"radiance", ANARI_ARRAY2D},
+               {"layout", ANARI_STRING},
+               {"scale", ANARI_FLOAT32},
+               {0, ANARI_UNKNOWN}
+            };
+            return parameters;
+         } else {
+            return nullptr;
+         }
+      default: return nullptr;
+   }
 }
 static const void * ANARI_RENDERER_default_info(int infoName, ANARIDataType infoType) {
    switch(infoName) {
@@ -14258,42 +14311,6 @@ static const void * ANARI_LIGHT_directional_info(int infoName, ANARIDataType inf
       default: return nullptr;
    }
 }
-static const void * ANARI_LIGHT_hdri_info(int infoName, ANARIDataType infoType) {
-   switch(infoName) {
-      case 4: // description
-         {
-            static const char *description = "hdri light object";
-            return description;
-         }
-      case 9: // parameter
-         if(infoType == ANARI_PARAMETER_LIST) {
-            static const ANARIParameter parameters[] = {
-               {"name", ANARI_STRING},
-               {"color", ANARI_FLOAT32_VEC3},
-               {"up", ANARI_FLOAT32_VEC3},
-               {"direction", ANARI_FLOAT32_VEC3},
-               {"radiance", ANARI_ARRAY2D},
-               {"layout", ANARI_STRING},
-               {"scale", ANARI_FLOAT32},
-               {0, ANARI_UNKNOWN}
-            };
-            return parameters;
-         } else {
-            return nullptr;
-         }
-      case 7: // sourceExtension
-         if(infoType == ANARI_STRING) {
-            static const char *extension = "KHR_LIGHT_HDRI";
-            return extension;
-         } else if(infoType == ANARI_INT32) {
-            static const int value = 13;
-            return &value;
-         } else {
-            return nullptr;
-         }
-      default: return nullptr;
-   }
-}
 static const void * ANARI_LIGHT_point_info(int infoName, ANARIDataType infoType) {
    switch(infoName) {
       case 4: // description
@@ -14928,10 +14945,10 @@ static const void * ANARI_INSTANCE_info(const char *subtype, int infoName, ANARI
 }
 static const void * ANARI_LIGHT_info(const char *subtype, int infoName, ANARIDataType infoType) {
    switch(subtype_hash(subtype)) {
-      case 5:
-         return ANARI_LIGHT_directional_info(infoName, infoType);
       case 7:
          return ANARI_LIGHT_hdri_info(infoName, infoType);
+      case 5:
+         return ANARI_LIGHT_directional_info(infoName, infoType);
       case 19:
          return ANARI_LIGHT_point_info(infoName, infoType);
       case 22:
