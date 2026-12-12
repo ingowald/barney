@@ -7,6 +7,7 @@
 #include "native/light/EnvMap.h"
 #include "native/light/DirLight.h"
 #include "native/light/PointLight.h"
+#include "native/light/SpotLight.h"
 #include "native/light/QuadLight.h"
 
 namespace BARNEY_NS {
@@ -19,6 +20,9 @@ namespace BARNEY_NS {
       const DirLight::DD  *dirLights     = nullptr;
       int                  numPointLights  = 0;
       const PointLight::DD  *pointLights     = nullptr;
+      /*! spot and ring lights */
+      int                  numSpotLights = 0;
+      const SpotLight::DD *spotLights    = nullptr;
       int                 *instIDToUserInstID = 0;
       // Indexed by native input instance ID, like instance attributes.
       const float         *instanceOrientations = nullptr;

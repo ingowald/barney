@@ -9,6 +9,7 @@
 #include "native/light/QuadLight.h"
 #include "native/light/DirLight.h"
 #include "native/light/EnvMap.h"
+#include "native/light/SpotLight.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -26,6 +27,10 @@ namespace BARNEY_NS {
         return std::make_shared<QuadLight>(device);
       if (type == "point")
         return std::make_shared<PointLight>(device);
+      if (type == "spot")
+        return std::make_shared<SpotLight>(device, /*isRing*/false);
+      if (type == "ring")
+        return std::make_shared<SpotLight>(device, /*isRing*/true);
       if (type == "envmap")
         return std::make_shared<EnvMapLight>(device);
     
