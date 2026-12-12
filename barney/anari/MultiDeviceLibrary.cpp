@@ -39,7 +39,7 @@
 // defined in anari_library_barney_optix_static
 // ------------------------------------------------------------------
 extern "C"
-barney::BarneyBaseDevice *createDevice_barney_optix(ANARILibrary,const char *);
+BARNEY_LIBRARY_NAME::BarneyBaseDevice *createDevice_barney_optix(ANARILibrary,const char *);
 #endif
 
 #if BARNEY_BACKEND_CUDA
@@ -47,7 +47,7 @@ barney::BarneyBaseDevice *createDevice_barney_optix(ANARILibrary,const char *);
 // defined in anari_library_barney_cuda_static
 // ------------------------------------------------------------------
 extern "C"
-barney::BarneyBaseDevice *createDevice_barney_cuda(ANARILibrary,const char *);
+BARNEY_LIBRARY_NAME::BarneyBaseDevice *createDevice_barney_cuda(ANARILibrary,const char *);
 #endif
 
 #if BARNEY_BACKEND_HIP
@@ -55,7 +55,7 @@ barney::BarneyBaseDevice *createDevice_barney_cuda(ANARILibrary,const char *);
 // defined in anari_library_barney_hip_static
 // ------------------------------------------------------------------
 extern "C"
-barney::BarneyBaseDevice *createDevice_barney_hip(ANARILibrary,const char *);
+BARNEY_LIBRARY_NAME::BarneyBaseDevice *createDevice_barney_hip(ANARILibrary,const char *);
 #endif
 
 #if BARNEY_BACKEND_VULKAN
@@ -63,7 +63,7 @@ barney::BarneyBaseDevice *createDevice_barney_hip(ANARILibrary,const char *);
 // defined in anari_library_barney_vulkan_static
 // ------------------------------------------------------------------
 extern "C"
-barney::BarneyBaseDevice *createDevice_barney_vulkan(ANARILibrary,const char *);
+BARNEY_LIBRARY_NAME::BarneyBaseDevice *createDevice_barney_vulkan(ANARILibrary,const char *);
 #endif
 
 #if BARNEY_BACKEND_CPU
@@ -71,10 +71,10 @@ barney::BarneyBaseDevice *createDevice_barney_vulkan(ANARILibrary,const char *);
 // defined in anari_library_barney_cpu_static
 // ------------------------------------------------------------------
 extern "C"
-barney::BarneyBaseDevice *createDevice_barney_cpu(ANARILibrary,const char *);
+BARNEY_LIBRARY_NAME::BarneyBaseDevice *createDevice_barney_cpu(ANARILibrary,const char *);
 #endif
 
-namespace barney {
+namespace BARNEY_LIBRARY_NAME {
 
 //   struct BarneyMultiLibrary : public ::anari::LibraryImpl
 //   {
@@ -157,7 +157,7 @@ namespace barney {
 
 
   
-} // namespace barney
+} // namespace BARNEY_LIBRARY_NAME
 
 #if BARNEY_BACKEND_OPTIX
 namespace BARNEY_NS_OPTIX { namespace anari {
@@ -195,8 +195,13 @@ namespace BARNEY_NS_CPU { namespace anari {
   }}
 #endif
 
+/* what ANARI_DEFINE_LIBRARY_ENTRYPOINT() would declare; that macro
+   cannot be used because the library's name comes from cmake
+   (BARNEY_ANARI_LIBRARY_NAME) */
 extern "C" BARNEY_LIBRARY_INTERFACE
-ANARI_DEFINE_LIBRARY_ENTRYPOINT(barney, handle, scb, scbPtr)
+ANARILibrary BARNEY_MULTI_LIBRARY_ENTRYPOINT_NAME(void *handle,
+                                                  ANARIStatusCallback scb,
+                                                  const void *scbPtr)
 {
 // #if 1
 # if BARNEY_BACKEND_OPTIX

@@ -16,6 +16,15 @@ cmake -S . -B build && cmake --build build --parallel
 On this branch `BARNEY_BACKEND_VULKAN` is the only backend that is on by
 default; turn on others explicitly.
 
+Also on this branch, the ANARI library that apps load is called **`barney_vkn`**
+(`ANARI_LIBRARY=barney_vkn`, file `libanari_library_barney_vkn.so`) instead of
+`barney`, so that it can be installed next to a regular barney. That name is
+set by the cmake variable `BARNEY_ANARI_LIBRARY_NAME`. All C++ namespaces start
+with it, too (`BARNEY_NS` is `barney_vkn_vulkan`, `BARNEY_LIBRARY_NAME` is
+`barney_vkn`), so that one app can load both. So never write `barney::` or
+`barney_vulkan::` in code; use those macros. The single-backend
+libraries keep their names (`barney_vulkan`, `barney_optix`, ...).
+
 All other backends compile the same `.cu`/`.h` files. Slang cannot do that, so
 **this backend has its own copy of all device code**, in `barney/native/slang/`.
 Any change to device code on `iw/kill-multi-rtc` therefore has to be ported by
@@ -261,9 +270,11 @@ These are where to expect merge conflicts:
   called `computeWorldBounds`; these are now `umeshComputeWorldBounds` and
   `BSField_computeWorldBounds`
 
-Two things to think about before merging `iw/vulkan` into any other branch:
+Three things to think about before merging `iw/vulkan` into any other branch:
 
 - The default backend: this branch turns off OptiX, and turns on vulkan.
+- The name of the ANARI library: this branch calls it `barney_vkn`, see
+  `BARNEY_ANARI_LIBRARY_NAME`. Some tests load it by that name.
 - The github workflows do not install the slang compiler, so they turn vulkan
   off, and explicitly turn on the backends that they are meant to build. This
   means that nothing builds the vulkan backend automatically. The workflows only

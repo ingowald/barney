@@ -31,7 +31,7 @@ def main():
                 sys.executable, str(generator), "--prefix", "generated",
                 "--json", str(code_gen), "--json", str(anari / "json" / "common"),
                 "--json", str(device.parent), "--device", str(device),
-                "--namespace", f"barney_{backend}", "--output", tmp,
+                "--namespace", "BARNEY_NS", "--output", tmp,
             ], check=True)
             for name in ("generated_queries.cpp", "generated_queries.h"):
                 content = (Path(tmp) / name).read_bytes()

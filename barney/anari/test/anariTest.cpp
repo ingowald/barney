@@ -83,7 +83,7 @@ int main(int argc, const char **argv)
 
   printf("initialize ANARI...");
 #if 1
-  anari::Library lib = anari::loadLibrary("barney", statusFunc);
+  anari::Library lib = anari::loadLibrary("barney_vkn", statusFunc);
 #else
   anari::Library lib = anari::loadLibrary("helide", statusFunc);
 #endif

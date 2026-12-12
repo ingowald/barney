@@ -86,7 +86,7 @@ if (BARNEY_AUTO_GENERATE_QUERIES)
     --json ${CMAKE_CURRENT_SOURCE_DIR}/json/common/
     --json ${CMAKE_CURRENT_SOURCE_DIR}/json/${backend}/
     --device ${CMAKE_CURRENT_SOURCE_DIR}/json/${backend}/barney_device.json
-    --namespace barney_${backend}
+    --namespace BARNEY_NS
     #--output ${CMAKE_CURRENT_BINARY_DIR}/generated_queries.cpp
     --output ${CMAKE_CURRENT_BINARY_DIR}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
@@ -104,6 +104,10 @@ else()
   set(QUERIES_SOURCES ${QUERIES_DIR}/generated_queries.cpp)
   set(QUERIES_INCLUDE ${QUERIES_DIR}/)
 endif()
+# the generated code does not include barneyDeviceConfig.h, so has to
+# get its namespace from here. MUST match BARNEY_NS in barneyConfig.h.in
+set_source_files_properties(${QUERIES_SOURCES} PROPERTIES
+  COMPILE_DEFINITIONS BARNEY_NS=${BARNEY_ANARI_LIBRARY_NAME}_${backend})
 
 
 # helper 'interface-'library that contains common settings for both

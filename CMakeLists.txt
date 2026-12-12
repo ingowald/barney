@@ -23,6 +23,14 @@ option(BARNEY_USE_SYSTEM_EMBREE "Use system embree for the CPU backend" OFF)
 # same for the vulkan backend and submodules/vulkanite
 option(BARNEY_USE_SYSTEM_VULKANITE "Use system vulkanite for the vulkan backend" OFF)
 
+# name under which apps load the (multi-backend) anari library. On this
+# branch that is not just 'barney', so that it can be installed next to
+# a regular barney without replacing that. This is also what all C++
+# namespaces start with (eg, barney_vkn_vulkan), so that an app can load
+# both at the same time. Has to be a valid C identifier.
+set(BARNEY_ANARI_LIBRARY_NAME "barney_vkn" CACHE STRING
+  "Name of the installed multi-backend ANARI library")
+
 option(BARNEY_BUILD_BSDF_TESTS "Build numerical packed BSDF quality tests" OFF)
 option(BARNEY_BUILD_TANGENT_TESTS "Build numerical tangent generation tests" OFF)
 option(BARNEY_BUILD_VOLUME_LIGHTING_TESTS "Build volume lighting regression tests" OFF)
@@ -320,6 +328,12 @@ target_include_directories(anari_library_barney PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}/)
 target_link_libraries(anari_library_barney PRIVATE
   barney_config)
+# anari derives both file name and entry point from the library's name,
+# so these two always have to match
+set_target_properties(anari_library_barney PROPERTIES
+  OUTPUT_NAME anari_library_${BARNEY_ANARI_LIBRARY_NAME})
+target_compile_definitions(anari_library_barney PRIVATE
+  -DBARNEY_MULTI_LIBRARY_ENTRYPOINT_NAME=anari_library_${BARNEY_ANARI_LIBRARY_NAME}_new_library)
 
 # ==================================================================
 # now, build - and link-add to multi-dev 'barney' - all possible

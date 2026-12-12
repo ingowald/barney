@@ -28,17 +28,20 @@
 #define BARNEY_STRINGIFY(x) #x
 #define BARNEY_TOSTRING(x) BARNEY_STRINGIFY(x)
 
-#define BARNEY_LIBRARY_NAME barney
+// C++ namespaces start with the name of the ANARI library that we build
+// (cmake variable BARNEY_ANARI_LIBRARY_NAME), so that several differently
+// named builds of barney can be loaded into the same process
+#define BARNEY_LIBRARY_NAME @BARNEY_ANARI_LIBRARY_NAME@
 #define BARNEY_BACKEND_NAME @BARNEY_BACKEND_NAME@
 #define BARNEY_BACKEND_STRING BARNEY_TOSTRING(@BARNEY_BACKEND_NAME@)
 #define BARNEY_DEVICE_NAME  barney_@BARNEY_BACKEND_NAME@
-#define BARNEY_NS           barney_@BARNEY_BACKEND_NAME@
-#define BARNEY_NS_OPTIX     barney_optix
-#define BARNEY_NS_CUDA      barney_cuda
-#define BARNEY_NS_CPU       barney_cpu
-#define BARNEY_NS_HIP       barney_hip
-#define BARNEY_NS_HIPRT     barney_hiprt
-#define BARNEY_NS_VULKAN    barney_vulkan
+#define BARNEY_NS           @BARNEY_ANARI_LIBRARY_NAME@_@BARNEY_BACKEND_NAME@
+#define BARNEY_NS_OPTIX     @BARNEY_ANARI_LIBRARY_NAME@_optix
+#define BARNEY_NS_CUDA      @BARNEY_ANARI_LIBRARY_NAME@_cuda
+#define BARNEY_NS_CPU       @BARNEY_ANARI_LIBRARY_NAME@_cpu
+#define BARNEY_NS_HIP       @BARNEY_ANARI_LIBRARY_NAME@_hip
+#define BARNEY_NS_HIPRT     @BARNEY_ANARI_LIBRARY_NAME@_hiprt
+#define BARNEY_NS_VULKAN    @BARNEY_ANARI_LIBRARY_NAME@_vulkan
 #define CREATE_DEVICE_FUNCTION_NAME createDevice_barney_@BARNEY_BACKEND_NAME@
 
 // the symbol anari/helium expects to find for the creator function

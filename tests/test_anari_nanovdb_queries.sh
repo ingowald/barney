@@ -24,7 +24,7 @@ static bool contains(const char *const *strings, const char *value)
 
 int main()
 {
-  using namespace QUERY_NAMESPACE;
+  using namespace BARNEY_NS;
   assert(contains(query_extensions(), "ANARI_KHR_SPATIAL_FIELD_NANOVDB"));
   assert(contains(query_object_types(ANARI_SPATIAL_FIELD), "nanovdb"));
   const auto *params = static_cast<const ANARIParameter *>(query_object_info(
@@ -56,7 +56,7 @@ int main()
 CPP
 
 for backend in cpu cuda optix hip hiprt; do
-  "${CXX:-c++}" -std=c++17 -DQUERY_NAMESPACE="barney_$backend" \
+  "${CXX:-c++}" -std=c++17 -DBARNEY_NS="barney_$backend" \
     -I"$queries/$backend" "$tmp/check.cpp" \
     "$queries/$backend/generated_queries.cpp" -o "$tmp/check"
   "$tmp/check"

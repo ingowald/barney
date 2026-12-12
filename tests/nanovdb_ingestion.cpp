@@ -60,7 +60,7 @@ static void status(const void *user, ANARIDevice, ANARIObject,
 struct Scene
 {
   int errors = 0;
-  ANARILibrary library = anariLoadLibrary("barney", status, &errors);
+  ANARILibrary library = anariLoadLibrary("barney_vkn", status, &errors);
   ANARIDevice device = anariNewDevice(library, "default");
   ANARISpatialField field;
   ANARIVolume volume;

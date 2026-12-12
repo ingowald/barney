@@ -8,7 +8,7 @@
 #include "helium/BaseDevice.h"
 #include "barneyDeviceConfig.h"
 
-namespace barney {
+namespace BARNEY_LIBRARY_NAME {
   
   struct BarneyBaseDevice : public helium::BaseDevice
   {

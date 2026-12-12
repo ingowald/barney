@@ -121,7 +121,7 @@ function(rtc_build_device_sources libname)
       OUTPUT ${cpp}
       COMMAND ${CMAKE_COMMAND}
         -DINPUT=${spv} -DOUTPUT=${cpp} -DNAME=${name}
-        -DNAMESPACE=barney_${backend}
+        -DNAMESPACE=${BARNEY_ANARI_LIBRARY_NAME}_${backend}
         -P ${vulkan_dir}/embedSpirv.cmake
       DEPENDS ${spv} ${vulkan_dir}/embedSpirv.cmake
       COMMENT "Embedding slang device code ${src}"

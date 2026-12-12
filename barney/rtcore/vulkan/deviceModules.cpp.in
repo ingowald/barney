@@ -2,7 +2,7 @@
 
 #include <cstddef>
 
-namespace barney_@backend@ {
+namespace @BARNEY_ANARI_LIBRARY_NAME@_@backend@ {
   namespace rtc {
 @module_decls@
     // MUST match declaration in rtcore/vulkan/VulkanContext.h
