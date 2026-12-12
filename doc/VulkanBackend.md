@@ -323,6 +323,9 @@ the hit is known to be accepted.
   1e30, and skips rays that are not finite.
 - Draw random numbers in the same order as the C++ code does; where C++ calls
   `rng()` several times in one expression, that is left to right.
+- **Never use `%` on numbers that can be negative.** In C++ that is well defined;
+  in SPIR-V it is not, and NVIDIA's driver returns garbage unless the divisor is
+  a power of two. See `rtc_texelIndex()`.
 - Pointers to null are `nullptr`, 64-bit literals need a `ULL` suffix, and `in`
   and `out` are reserved words.
 - Slang 2026.1.1 crashes when indexing an `int[3]` member of a struct; use

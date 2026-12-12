@@ -126,13 +126,14 @@ int rtc_texelIndex(int i, int N, int addressMode, bool normalizedCoords)
   if (i >= 0 && i < N) return i;
   if (addressMode == RTC_ADDRESS_BORDER) return -1;
   if (normalizedCoords) {
-    if (addressMode == RTC_ADDRESS_WRAP) {
-      const int m = i % N;
-      return m < 0 ? m+N : m;
-    }
+    /* mind: in vulkan, the result of '%' is undefined if an operand is
+       negative. (-1-i) is how many texels we are to the left of texel
+       -1; since 'i' is negative that can't overflow, either */
+    if (addressMode == RTC_ADDRESS_WRAP)
+      return i >= 0 ? i % N : N-1-((-1-i) % N);
     if (addressMode == RTC_ADDRESS_MIRROR) {
-      int m = i % (2*N);
-      if (m < 0) m += 2*N;
+      // texel -1 is the mirror image of texel 0, and so on
+      const int m = (i >= 0 ? i : -1-i) % (2*N);
       return m < N ? m : 2*N-1-m;
     }
   }
