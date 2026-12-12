@@ -316,9 +316,9 @@ namespace BARNEY_NS {
     }
 
     __rtc_global
-    void computeWorldBounds(rtc::ComputeInterface ci,
-                            UMeshField::DD mesh,
-                            box3f *pWorldBounds)
+    void umeshComputeWorldBounds(rtc::ComputeInterface ci,
+                                 UMeshField::DD mesh,
+                                 box3f *pWorldBounds)
     {
 #if RTC_DEVICE_CODE
       int tid = ci.getLaunchIndex().x;
@@ -355,7 +355,7 @@ namespace BARNEY_NS {
           = (box3f*)rtc->allocMem(sizeof(box3f));
       box3f emptyBox;
       rtc->copy(d_pWorldBounds,&emptyBox,sizeof(emptyBox));
-      __rtc_launch(rtc,computeWorldBounds,
+      __rtc_launch(rtc,umeshComputeWorldBounds,
                    divRoundUp(numCells,128),128,
                    getDD(),d_pWorldBounds);
     

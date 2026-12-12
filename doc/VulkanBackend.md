@@ -1,0 +1,323 @@
+# Vulkan backend, and how to keep it in sync
+
+The `vulkan` backend runs barney through [vulkanite](https://github.com/vulkanite/vulkanite),
+with all device code written in [slang](https://shader-slang.org). It is
+developed on branch `iw/vulkan`, which branched off `iw/kill-multi-rtc`.
+
+To build it, install vulkanite and the slang compiler (`slangc`; developed with
+version 2026.1.1), make sure cmake can find both (`CMAKE_PREFIX_PATH`,
+`CMAKE_SLANG_COMPILER`), and run cmake. On this branch
+`BARNEY_BACKEND_VULKAN` is the only backend that is on by default; turn on
+others explicitly. See [performance](#performance) for a change to vulkanite
+that makes a large difference.
+
+All other backends compile the same `.cu`/`.h` files. Slang cannot do that, so
+**this backend has its own copy of all device code**, in `barney/native/slang/`.
+Any change to device code on `iw/kill-multi-rtc` therefore has to be ported by
+hand. This document is the guide for doing that.
+
+## Sync state
+
+| | |
+|---|---|
+| Upstream branch | `iw/kill-multi-rtc` |
+| **Last upstream commit that is ported** | `8ec86bf8` ("lights: add spot and ring lights") |
+
+Update the commit above whenever newer upstream changes have been ported. It is
+the starting point for the next port.
+
+## Porting new upstream changes
+
+### 1. Merge, and see what changed
+
+```sh
+SYNC=8ec86bf8      # from the table above
+git fetch origin
+git log --oneline $SYNC..origin/iw/kill-multi-rtc
+git merge origin/iw/kill-multi-rtc
+```
+
+Host code (`.cpp`, `commit()`, `build()`, `getDD()`, parameter handling, the
+ANARI layer, ...) is shared, so that comes in with the merge. What is left is
+the device code:
+
+```sh
+git diff $SYNC..origin/iw/kill-multi-rtc -- barney/native barney/rtcore
+```
+
+### 2. Port each changed piece of device code
+
+Look up each changed file in the [file map](#file-map), and make the same change
+in its slang counterpart. What to look for:
+
+| Upstream change | What to do |
+|---|---|
+| Logic in a device function | Change the slang function of the same or similar name |
+| Member added, removed, or moved in a struct the device reads (`DD`s, `Ray`, `PathState`, `HitIDs`, tiles, `OptixGlobals`, ...) | Change the slang struct **and** `layouts.inl`; see [memory layout](#memory-layout) |
+| New, removed, or re-ordered arguments of a `__rtc_global` kernel | Change its `RTC_KERNEL_ARGS(name)` struct. **Nothing checks this automatically** |
+| New `__rtc_global` kernel | Add an `RTC_KERNEL` of the *same name*; see [kernels](#compute-kernels) |
+| New geometry or volume type (`RTC_EXPORT_USER_GEOM`) | See [ray tracing programs](#ray-tracing-programs) |
+| New enum value that the device uses | Change the matching constant in slang; these are marked `MUST match` |
+| New `.dev.cu` file | Add to `BARNEY_SLANG_IMPLEMENTED_DEV_SOURCES` in `sources.cmake` once ported |
+| New function in the `rtc::` host interface of other backends | Implement it in `barney/rtcore/vulkan/` |
+| New `#if BARNEY_RTC_...` in shared code | Decide which branch vulkan needs. Vulkan is *not* the CPU backend: pointers from `rtc->allocMem` are device addresses, and cannot be dereferenced on the host |
+| cuBQL submodule update | `cubql.slang.h` has copies of cuBQL's node layouts and traversal |
+| NanoVDB update | `nanovdb.slang.h` has copies of some constants from `PNanoVDB.h` |
+
+### 3. Check
+
+What gets caught automatically, and what does not:
+
+| Mistake | Caught by |
+|---|---|
+| Struct layout differs, for structs in `layouts.inl` | `vulkan_layouts` test |
+| `.dev.cu` file without slang version | cmake warning |
+| Kernel or geometry type without slang version | exception the first time it is used ("there is no slang implementation of ...") |
+| Missing `rtc::` host function | compile or link error |
+| Kernel arguments that do not match | **nothing** (garbage, or "device lost") |
+| Changed logic that was not ported | **nothing**, other than comparing images |
+
+So always do both of these:
+
+```sh
+cmake -S . -B _out/vulkan \
+  -DBARNEY_BACKEND_VULKAN=ON \
+  -DBARNEY_BACKEND_OPTIX=ON -DBARNEY_BACKEND_CPU=ON \
+  -DBARNEY_BUILD_VULKAN_LAYOUT_TESTS=ON
+cmake --build _out/vulkan --parallel
+ctest --test-dir _out/vulkan -R vulkan_layouts --output-on-failure
+```
+
+The `.cu` based tests in `tests/` are not used for this backend, so ignore those,
+and any changes to them. Then render the same scenes with the ANARI libraries `barney_vulkan` and
+`barney_optix` (or `barney_cpu`), and compare frame channels. Cover whatever the
+port touched, and make sure that it really is visible in the image. What to
+expect after averaging 64 frames:
+
+- `channel.depth`, `channel.primitiveId`, `channel.objectId`: the same, other
+  than for a few pixels at silhouettes (about 0.02%), and wherever hits are
+  random, such as at the fringes of a volume (up to about 0.3%). Any more than
+  that is a bug.
+- Mean color: within about 0.2%. All backends use the same random number
+  generator, but individual pixels still differ by noise, because rounding and
+  order of traversal differ. Comparing OptiX to CPU shows how much noise to
+  expect.
+- `channel.instanceId` of spheres differs; see
+  [intentional differences](#intentional-differences).
+
+### 4. Update the sync commit
+
+...in the table at the top, in the same commit as the port.
+
+## File map
+
+Paths on the left are relative to `barney/native/`, those on the right to
+`barney/native/slang/`. Files ending in `.slang` get compiled into one SPIR-V
+module each (see `sources.cmake`); `.slang.h` files get included by those.
+
+| C++ | slang |
+|---|---|
+| `common/{math,random,half,barney-common}.h` | `math.slang.h` |
+| `render/{Ray,HitIDs,RayQueue}.h`, `PathState` | `ray.slang.h` |
+| `render/{ShadingInteraction,AdjustNormalForView}.h`, `packedBSDF/*.h` | `bsdf.slang.h` |
+| `render/{HitAttributes,GeometryAttributes,TypedRead,Sampler}.h`, `material/*.h` | `material.slang.h` |
+| `light/*.h`, `render/{DeviceWorld,Renderer}.h`, `struct OptixGlobals` | `world.slang.h` |
+| `render/Bounce.h` | `bounce.slang.h` |
+| `kernels/generateRays.cu` | `generateRays.slang` |
+| `kernels/shadeRays.cu` | `shadeRays.slang` |
+| `kernels/traceRays.dev.cu` | `traceRays.slang` |
+| `Camera.h`, tile structs in `fb/TiledFB.h` | `frame.slang.h` |
+| `fb/{TiledFB,FrameBuffer}.cu` | `frameBuffer.slang` |
+| `light/EnvMap.cu` | `envMap.slang` |
+| `render/OptixGlobals.h` (functions), device code in `geometry/Geometry.h` | `trace.slang.h` |
+| `DD`s in `geometry/{Triangles,Spheres,Cylinders,Capsules,Cones}.h` | `geometries.slang.h` |
+| `geometry/Triangles.dev.cu` | `triangles.slang` |
+| `geometry/{Spheres,Cylinders,Capsules,Cones}.dev.cu` | `{spheres,cylinders,capsules,cones}.slang`; what they share is in `userGeom.slang.h` |
+| `volume/{MCGrid,TransferFunction,PrincipledVolume,Volume,DDA}.h`, `geometry/IsoSurface.h`, `DD`s in `volume/MCAccelerator.h` | `volume.slang.h` |
+| Programs in `volume/MCAccelerator.h`, `Woodcock` in `volume/Volume.h` | `mcAccel.slang.h` |
+| `volume/MCGrid.cuh` | `mcGrid.slang.h` |
+| Kernels in `volume/{MCGrid,StructuredData}.cu` | `mcGrid.slang` |
+| `volume/StructuredData.{h,dev.cu}` | `structuredData.slang.h`, `structuredData.slang` |
+| `volume/NanoVDB.{h,dev.cu}` | `nanovdb.slang.h`, `nanovdbMC.slang` |
+| Kernels in `volume/NanoVDB.cu`, `scalarRange` in `volume/NanoVDBHelpers.h` | `nanovdbMCs.slang` |
+| `umesh/common/ElementIntersection.h` | `elements.slang.h` |
+| `umesh/common/UMeshField.h`, `umesh/mc/UMeshCuBQLSampler.h` | `umesh.slang.h` |
+| Kernels in `umesh/common/UMeshField.cu` | `umeshField.slang` |
+| `umesh/mc/UMeshMC.dev.cu` | `umeshMC.slang` |
+| `amr/{BlockStructuredField,BlockStructuredCuBQLSampler}.h` | `blockStructured.slang.h` |
+| Kernels in `amr/BlockStructuredField.cu` | `blockStructuredField.slang` |
+| `amr/BlockStructuredMC.dev.cu` | `blockStructuredMC.slang` |
+| `cuBQL/bvh.h`, `cuBQL/traversal/fixedBoxQuery.h` (submodule) | `cubql.slang.h` |
+
+`barney/rtcore/vulkan/` is the implementation of the `rtc::` interface. Its
+`slang/` directory has what device code gets from rtcore: kernel and program
+macros, atomics, and textures.
+
+### Status
+
+| Feature | State |
+|---|---|
+| Triangles, spheres, cylinders, capsules, cones, instances | matches OptiX and CPU |
+| Matte and physically based materials, samplers | matches OptiX and CPU |
+| Ambient, directional, point, spot, ring, quad, and HDRI lights | ported; scenes with several of these match OptiX and CPU |
+| Perspective, orthographic, omnidirectional camera; cut plane | matches OptiX and CPU |
+| Structured volumes and iso-surfaces; principled volumes; multi-scattering | matches OptiX and CPU |
+| Unstructured meshes (hexes, tets, wedges, pyramids; vertex and cell data), and iso-surfaces in those | matches OptiX and CPU |
+| AMR, and iso-surfaces in AMR | matches OptiX. Does not work on CPU, see below |
+| NanoVDB (float, Fp4, Fp8, Fp16, FpN) | matches OptiX and CPU. No iso-surfaces on any backend |
+| MPI (`fb/DistFB.cu`, `globalTrace/{TwoStage,All2all}.cu`) | not ported |
+| Denoising | not available |
+
+`TwoStage.cu` and `All2all.cu` both have kernels called `buildHitsOnly`,
+`buildStagedRayQueue`, `createRayOnly`, `initHitIDs`, and `reduceHitIDs`. Those
+have to get unique names before either can be ported.
+
+### Shared files that this backend had to change
+
+These are where to expect merge conflicts:
+
+- `CMakeLists.txt`, `barney/barneyConfig.h.in`, `barney/native/CMakeLists.txt`,
+  `barney/anari/MultiDeviceLibrary.cpp`: the new backend, and its test
+- `umesh/mc/UMeshCuBQLSampler.cu`, `amr/BlockStructuredCuBQLSampler.cu`: build
+  the BVH through `rtc::buildCuBQL`
+- `umesh/common/UMeshField.cu`, `amr/BlockStructuredField.cu`: both had a kernel
+  called `computeWorldBounds`; these are now `umeshComputeWorldBounds` and
+  `BSField_computeWorldBounds`
+
+Two things to think about before merging `iw/vulkan` into any other branch:
+
+- The default backend: this branch turns off OptiX, and turns on vulkan.
+- The github workflows do not set `BARNEY_BACKEND_VULKAN`, and do not install
+  vulkanite. They only run for `main`.
+
+`barney/anari/json/vulkan/` is a copy of `json/cpu/`, and
+`barney/anari/pre_generated_queries/vulkan/` gets generated from that. If
+upstream changes those for the other backends, do the same for vulkan.
+
+## How it works
+
+### Memory layout
+
+Structs get written by C++, and read by slang, so both have to agree on every
+offset. Modules get compiled with `-fvk-use-c-layout`, which does that, with one
+exception: **slang does not count padding at the end of a struct as part of that
+struct**. If that struct is a member of another one, then slang places the next
+member into that padding, where C++ does not. So:
+
+- Any shared struct whose C++ version has padding at its end needs an explicit
+  `_pad` member in slang.
+- Any shared struct, and members after which something could shift, go into
+  `layouts.inl`. That list is used by both the slang kernel `_layoutCheck` and
+  `tests/vulkan_layouts.cpp`.
+
+C++ `bool` is `uint8_t` in slang. Slang has no unions: BSDF data is an array of
+words, and material parameters are an array indexed by constants such as
+`PBR_baseColor`.
+
+### Compute kernels
+
+`__rtc_launch(rtc,kernel,...)` launches the slang entry point that has *the same
+name as the C++ function*, so names have to be unique across all of barney.
+Arguments get packed as if they were members of a C struct:
+
+```hlsl
+RTC_KERNEL_ARGS(mapMCs) { MajorantsGrid mcGrid; TransferFunction xf; };
+RTC_KERNEL(mapMCs)
+{
+  RTC_KERNEL_BEGIN(mapMCs);
+  const int ix = int(ci.getLaunchIndex().x);
+  ...
+}
+```
+
+`RTC_DEVICE_CODE` is never set for this backend, so C++ kernels have empty
+bodies.
+
+For template kernels the namespace gets dropped, and template arguments get
+appended: `NanoVDBData_computeMCs<nanovdb::Fp4>` becomes
+`NanoVDBData_computeMCs_Fp4`.
+
+### Ray tracing programs
+
+For a geometry type `Foo`, the host looks for the entry points `Foo_bounds`,
+`Foo_intersect`, `Foo_anyHit`, and `Foo_closestHit`. The latter two are optional.
+Use `RTC_EXPORT_BOUNDS` and `RTC_EXPORT_INTERSECT`; see `cylinders.slang` for a
+simple example. For a volume, implement `ISampler`, and use `EXPORT_MC_VOLUME`
+and `EXPORT_MC_ISOSURFACE`; see `structuredData.slang`.
+
+There is no ray payload. The current ray is `getRay()`, which finds it through
+the launch index. As on all other backends, intersection programs fill in the
+ray's hit right when they report it; use `commitHit()` for that, and only once
+the hit is known to be accepted.
+
+### Things to know when writing slang for barney
+
+- Every entry point has to call `rtcEnableInfAndNan()`; the `RTC_...` macros do
+  that. Without it NVIDIA's driver assumes that there are no infinities, and
+  expressions like `BARNEY_INF*(1.f-eps)` become undefined.
+- Vulkan does not allow infinite rays. `traceRays.slang` clamps ray lengths to
+  1e30, and skips rays that are not finite.
+- Draw random numbers in the same order as the C++ code does; where C++ calls
+  `rng()` several times in one expression, that is left to right.
+- Pointers to null are `nullptr`, 64-bit literals need a `ULL` suffix, and `in`
+  and `out` are reserved words.
+- Slang 2026.1.1 crashes when indexing an `int[3]` member of a struct; use
+  `vec3i`.
+- There is no recursion. See `umeshRasterCells` for how to get around that.
+- Large `static const` tables are dangerous: the optimizer makes a copy for each
+  use. See `PNANOVDB_GRID_TYPE_GET` in `nanovdb.slang.h`, which was 18MB of
+  SPIR-V before replacing such a table.
+
+### Host side
+
+- There can be only one vulkanite context per process, and all `rtc::Device`s
+  share that (`VulkanContext`).
+- Textures are done in software (`texture.slang.h`), with CUDA's rules for
+  addressing and filtering. Vulkanite does not have 3D textures, or textures in
+  compute kernels.
+- cuBQL has no vulkan builder, so BVHs get built on the host and then uploaded
+  (`cuBQLBuilder.h`). Its host builder throws "not yet implemented" for the wide
+  BVHs that AMR uses, so we build a binary one and collapse that. The CPU
+  backend calls that same host builder, which is why AMR fails there.
+- Vulkanite cannot free acceleration structures, geometries, geometry types, or
+  kernels, so `Group` and `VulkanContext` recycle those.
+
+### Performance
+
+As of vulkanite 0.8.0 (`4e0a320`), all of its device buffers are in *system*
+memory: `DeviceBuffer` in `vulkanite/Buffer.cpp` allocates with
+`VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT`. Replacing that with
+`VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT` puts them into device
+memory that the host can still map. Milliseconds per frame, for 256x256 pixels
+on a RTX 4070 laptop GPU:
+
+| Scene | vulkanite as is | with that change | OptiX |
+|---|---|---|---|
+| Triangle meshes, depth of field | 155 | 1.7 | 1.7 |
+| Physically based materials | 179 | 5.0 | 4.1 |
+| Structured volume | 111 | 2.2 | 1.7 |
+
+That change is *not* part of vulkanite. Things to consider for it: the host
+reads such memory very slowly, and without resizable BAR there is only 256MB of
+it.
+
+The first frame can take several seconds, while the driver compiles the ray
+tracing pipeline. It caches the result on disk.
+
+## Intentional differences
+
+The slang code does the following differently from the C++ code as of `8ec86bf8`,
+because the C++ version looks like a bug. If any of these get fixed upstream
+then there is nothing to port; remove them from this list.
+
+| C++ | What C++ does | What slang does |
+|---|---|---|
+| `Spheres.dev.cu` | Overwrites instance ID in the ID buffer with `world.rank`, so all spheres have instance ID 0 | Writes the instance ID |
+| `Spheres.dev.cu` | Writes the hit position to `ray.P` before testing cut plane and opacity, so a rejected sphere can corrupt an earlier hit | Writes the ray only for accepted hits |
+| `Cylinders.dev.cu`, `Cones.dev.cu` | Modifies ray and ID buffer before testing the cut plane | Tests the cut plane first |
+| `Cones.dev.cu` | Lower bound of the second end uses the first end's radius, which cuts off cones that get wider | Uses each end's own radius |
+| `TransferFunction.h` | Reads `values[-1]` if there is only one value | Clamps the index |
+
+There is one thing that slang simplifies: `NanoVDBDataSampler::sample()` in C++
+repeats the world-to-index transform in double precision if it overflows; slang
+does not, and clamps to the bounds of the grid.

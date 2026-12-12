@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "native/umesh/mc/UMeshCuBQLSampler.h"
+#if BARNEY_RTC_VULKAN
+# include "rtcore/vulkan/cuBQLBuilder.h"
+#endif
 
 namespace BARNEY_NS {
   namespace native {
@@ -57,6 +60,8 @@ namespace BARNEY_NS {
                                 (const cuBQL::box_t<float,3>*)primBounds,
                                 numCells,
                                 cuBQL::BuildConfig());
+#elif BARNEY_RTC_VULKAN
+      rtc::buildCuBQL(device->rtc,bvh,primBounds,numCells);
 #else
       /*! iw - make sure to have cubql use regular device memory, not
         async mallocs; else we may allocate all memory on the first

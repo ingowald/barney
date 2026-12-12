@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "native/amr/BlockStructuredCuBQLSampler.h"
+#if BARNEY_RTC_VULKAN
+# include "rtcore/vulkan/cuBQLBuilder.h"
+#endif
 
 namespace BARNEY_NS {
   namespace native {
@@ -58,6 +61,8 @@ namespace BARNEY_NS {
                                 (const cuBQL::box_t<float,3>*)primBounds,
                                 numPrims,
                                 cuBQL::BuildConfig());
+#elif BARNEY_RTC_VULKAN
+      rtc::buildCuBQL(device->rtc,bvh,primBounds,numPrims);
 #else
       /*! make sure to have cubql use regular device memory, not async
         mallocs; else we may allocate all memory on the first gpu */

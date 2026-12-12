@@ -61,9 +61,9 @@ namespace BARNEY_NS {
     }
   
     __rtc_global
-    void computeWorldBounds(const rtc::ComputeInterface &ci,
-                            box3f *pBounds,
-                            const BlockStructuredField::DD dd)
+    void BSField_computeWorldBounds(const rtc::ComputeInterface &ci,
+                                    box3f *pBounds,
+                                    const BlockStructuredField::DD dd)
     {
 #if RTC_DEVICE_CODE
       int tid = ci.getLaunchIndex().x;
@@ -308,7 +308,7 @@ namespace BARNEY_NS {
       box3f *d_worldBounds = (box3f *)rtc->allocMem(sizeof(box3f));
       rtc->copy(d_worldBounds,&worldBounds,sizeof(worldBounds));
       __rtc_launch(// dev and kernel
-                   rtc,computeWorldBounds,
+                   rtc,BSField_computeWorldBounds,
                    // launch config
                    divRoundUp(numBlocks,128),128,
                    // kernel args

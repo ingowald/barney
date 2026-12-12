@@ -9,9 +9,12 @@
 # ----------- enable/disable different devices we can build
 option(BARNEY_BACKEND_CPU    "Build Embree/CPU Backend"    OFF)
 option(BARNEY_BACKEND_CUDA   "Build (native) CUDA Backend" OFF)
-option(BARNEY_BACKEND_OPTIX  "Build OptiX Backend"         ON)
+option(BARNEY_BACKEND_OPTIX  "Build OptiX Backend"         OFF)
 option(BARNEY_BACKEND_HIP    "Build HIP Backend"           OFF)
 option(BARNEY_BACKEND_HIPRT  "Build HIPRT Backend"         OFF)
+# requires an installed vulkanite, and the slang compiler. This is the
+# branch for developing that backend, so it is the only one on by default
+option(BARNEY_BACKEND_VULKAN "Build Vulkan/Slang Backend"  ON)
 option(BARNEY_MPI            "Enable MPI Support"          OFF)
 # by default the CPU backend builds embree from submodules/embree
 # (statically, in its own namespace); this uses an installed embree
@@ -21,12 +24,15 @@ option(BARNEY_USE_SYSTEM_EMBREE "Use system embree for the CPU backend" OFF)
 option(BARNEY_BUILD_BSDF_TESTS "Build numerical packed BSDF quality tests" OFF)
 option(BARNEY_BUILD_TANGENT_TESTS "Build numerical tangent generation tests" OFF)
 option(BARNEY_BUILD_VOLUME_LIGHTING_TESTS "Build volume lighting regression tests" OFF)
+option(BARNEY_BUILD_VULKAN_LAYOUT_TESTS "Build test that checks that C++ and slang structs match" OFF)
 
 if (NOT (BARNEY_BACKEND_CPU OR BARNEY_BACKEND_CUDA 
-         OR BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT))
+         OR BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT
+         OR BARNEY_BACKEND_VULKAN))
   message(FATAL_ERROR "No back-end selected, nothing will be built."
                   "Enable CMake options BARNEY_BACKEND_CPU, BARNEY_BACKEND_CUDA, "
-                  "BARNEY_BACKEND_OPTIX, BARNEY_BACKEND_HIP, BARNEY_BACKEND_HIPRT")
+                  "BARNEY_BACKEND_OPTIX, BARNEY_BACKEND_HIP, BARNEY_BACKEND_HIPRT, "
+                  "BARNEY_BACKEND_VULKAN")
 endif()
 
 # ------------------------------------------------------------------
@@ -64,7 +70,8 @@ include(GNUInstallDirs)
 include(CheckLanguage)
 
 if (BARNEY_BUILD_BSDF_TESTS OR BARNEY_BUILD_TANGENT_TESTS
-    OR BARNEY_BUILD_VOLUME_LIGHTING_TESTS)
+    OR BARNEY_BUILD_VOLUME_LIGHTING_TESTS
+    OR BARNEY_BUILD_VULKAN_LAYOUT_TESTS)
   enable_testing()
 endif()
 
@@ -322,6 +329,7 @@ build_barney(cuda)
 build_barney(optix)
 build_barney(hip)
 build_barney(hiprt)
+build_barney(vulkan)
 
 # this installs the MULTI-library (ie, the 'barney' device that
 # internally switches to barney_cuda, barney_optix, etc)

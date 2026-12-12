@@ -128,6 +128,12 @@ For CUDA/OptiX Acceleration, it also requires:
 - `OptiX`, as part of OWL. See documentation in OWL (https://github.com/NVIDIA/owl) for 
    where to get, and how to best install for OWL to easily find it)
 
+For Vulkan Acceleration (see [doc/VulkanBackend.md](doc/VulkanBackend.md)), it instead requires:
+
+- `vulkanite` (https://github.com/vulkanite/vulkanite)
+
+- `slangc`, the slang compiler (https://shader-slang.org)
+
 For AMD GPU (ROCm/HIP) Acceleration, it instead requires:
 
 - `ROCm` (https://rocm.docs.amd.com/), version 7 and up, which provides `hipcc`
