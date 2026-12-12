@@ -220,8 +220,9 @@ have to get unique names before either can be ported.
 
 These are where to expect merge conflicts:
 
-- `.gitmodules`, `CMakeLists.txt`, `barney/barneyConfig.h.in`, `barney/native/CMakeLists.txt`,
-  `barney/anari/MultiDeviceLibrary.cpp`: the new backend, and its test
+- `.gitmodules`, `CMakeLists.txt`, `barney/barneyConfig.h.in`,
+  `barney/native/CMakeLists.txt`, `barney/anari/MultiDeviceLibrary.cpp`: the new
+  backend, its test, and the vulkanite submodule
 - `umesh/mc/UMeshCuBQLSampler.cu`, `amr/BlockStructuredCuBQLSampler.cu`: build
   the BVH through `rtc::buildCuBQL`
 - `umesh/common/UMeshField.cu`, `amr/BlockStructuredField.cu`: both had a kernel
@@ -233,6 +234,12 @@ Two things to think about before merging `iw/vulkan` into any other branch:
 - The default backend: this branch turns off OptiX, and turns on vulkan.
 - The github workflows do not set `BARNEY_BACKEND_VULKAN`, and do not install
   the slang compiler. They only run for `main`.
+
+`barney/anari/json/vulkan/` is a copy of `json/cpu/`, minus everything related
+to denoising. If upstream changes those files for the other backends, do the
+same for vulkan, then build with `-DBARNEY_AUTO_GENERATE_QUERIES=ON`, and copy
+the `generated_queries.{h,cpp}` that this writes into the build directory to
+`barney/anari/pre_generated_queries/vulkan/`.
 
 ## How it works
 

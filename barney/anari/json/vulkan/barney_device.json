@@ -42,7 +42,6 @@
       "khr_camera_omnidirectional",
       "khr_geometry_isosurface",
       "khr_light_quad",
-      "khr_renderer_denoise",
       "khr_sampler_primitive",
       "khr_spatial_field_nanovdb",
       "bn_frame_channel_motion",
@@ -87,15 +86,6 @@
           "default": 1024,
           "minimum": 0,
           "description": "stop refining the frame after this number of samples"
-        },
-        {
-          "name": "fadeOutDenoiser",
-          "types": [
-            "ANARI_BOOL"
-          ],
-          "tags": [],
-          "default": false,
-          "description": "fade out denoiser during accumulation"
         },
         {
           "name": "upscale",
