@@ -155,16 +155,14 @@ and any changes to them. Then render the same scenes with the ANARI libraries `b
 port touched, and make sure that it really is visible in the image. What to
 expect after averaging 64 frames:
 
-- `channel.depth`, `channel.primitiveId`, `channel.objectId`: the same, other
-  than for a few pixels at silhouettes (about 0.02%), and wherever hits are
-  random, such as at the fringes of a volume (up to about 0.3%). Any more than
-  that is a bug.
+- `channel.depth`, `channel.primitiveId`, `channel.objectId`, and
+  `channel.instanceId`: the same, other than for a few pixels at silhouettes
+  (about 0.02%), and wherever hits are random, such as at the fringes of a
+  volume (up to about 0.3%). Any more than that is a bug.
 - Mean color: within about 0.2%. All backends use the same random number
   generator, but individual pixels still differ by noise, because rounding and
   order of traversal differ. Comparing OptiX to CPU shows how much noise to
   expect.
-- `channel.instanceId` of spheres differs; see
-  [intentional differences](#intentional-differences).
 
 ### 4. Update the sync commit
 
@@ -249,8 +247,10 @@ These are where to expect merge conflicts:
 Two things to think about before merging `iw/vulkan` into any other branch:
 
 - The default backend: this branch turns off OptiX, and turns on vulkan.
-- The github workflows do not set `BARNEY_BACKEND_VULKAN`, and do not install
-  the slang compiler. They only run for `main`.
+- The github workflows do not install the slang compiler, so they turn vulkan
+  off, and explicitly turn on the backends that they are meant to build. This
+  means that nothing builds the vulkan backend automatically. The workflows only
+  run for `main`.
 
 `barney/anari/json/vulkan/` is a copy of `json/cpu/`, minus everything related
 to denoising. If upstream changes those files for the other backends, do the
@@ -376,18 +376,23 @@ vulkanite to upload through staging buffers, too.
 
 ## Intentional differences
 
-The slang code does the following differently from the C++ code as of `8ec86bf8`,
-because the C++ version looks like a bug. If any of these get fixed upstream
-then there is nothing to port; remove them from this list.
+As of `8ec86bf8` there were several bugs in the C++ device code that the slang
+code did not have. These are now fixed in the C++ code on this branch, **but not
+on `iw/kill-multi-rtc`**:
 
-| C++ | What C++ does | What slang does |
-|---|---|---|
-| `Spheres.dev.cu` | Overwrites instance ID in the ID buffer with `world.rank`, so all spheres have instance ID 0 | Writes the instance ID |
-| `Spheres.dev.cu` | Writes the hit position to `ray.P` before testing cut plane and opacity, so a rejected sphere can corrupt an earlier hit | Writes the ray only for accepted hits |
-| `Cylinders.dev.cu`, `Cones.dev.cu` | Modifies ray and ID buffer before testing the cut plane | Tests the cut plane first |
-| `Cones.dev.cu` | Lower bound of the second end uses the first end's radius, which cuts off cones that get wider | Uses each end's own radius |
-| `TransferFunction.h` | Reads `values[-1]` if there is only one value | Clamps the index |
+| C++ | What was wrong |
+|---|---|
+| `Spheres.dev.cu` | Overwrote the instance ID in the ID buffer with `world.rank`, so all spheres had instance ID 0 |
+| `Spheres.dev.cu` | Wrote the hit position to `ray.P` before testing cut plane and opacity, so a rejected sphere could corrupt an earlier hit |
+| `Spheres.dev.cu` | Transformed normals like vectors, which is wrong for instances with non-uniform scale (`45711473` had fixed that, but `42c87233` brought it back). Slang had this, too |
+| `Cylinders.dev.cu`, `Cones.dev.cu` | Modified ray and ID buffer before testing the cut plane, so a primitive that was cut away could corrupt an earlier hit |
+| `Cylinders.dev.cu` | For rays that start inside: never used the normal of the cap, and moved the hit point outside the cylinder, so that light leaked in. Slang had this, too |
+| `Cones.dev.cu` | Lower bound of the second end used the first end's radius, which cut off cones that get wider |
+| `TransferFunction.h` | Read `values[-1]` if there was only one value |
 
-There is one thing that slang simplifies: `NanoVDBDataSampler::sample()` in C++
-repeats the world-to-index transform in double precision if it overflows; slang
-does not, and clamps to the bounds of the grid.
+If these get fixed differently on `iw/kill-multi-rtc`, then expect merge
+conflicts in those files, and change slang to match.
+
+What still differs on purpose: `NanoVDBDataSampler::sample()` in C++ repeats the
+world-to-index transform in double precision if it overflows; slang does not,
+and clamps to the bounds of the grid.

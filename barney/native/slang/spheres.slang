@@ -70,7 +70,7 @@ void Spheres_doIntersect(Spheres *self)
   hitData.worldPosition      = worldP;
   hitData.objectPosition     = objectP;
   hitData.worldShadingNormal
-    = normalize(transformVectorFromObjectToWorldSpace(objectN));
+    = normalize(transformNormalFromObjectToWorldSpace(objectN));
   hitData.objectNormal       = vec4f(objectN,1.f);
   hitData.primID             = primID;
   hitData.instID             = instID;
@@ -89,6 +89,7 @@ void Spheres_doIntersect(Spheres *self)
   if (coverage < 1.f) {
     Ray *ray = getRay();
     const uint2 r = pcg(uint2(instID,primID));
+    // (this mixes into the current seed, it doesn't replace that)
     RNGSeed seed = ray->rngSeed;
     seed.seed(r.x,r.y);
     ray->rngSeed = seed;

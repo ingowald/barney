@@ -46,7 +46,7 @@ void Cylinders_doIntersect(Cylinders *self)
   const float c    = radius*radius * s2 - dot(perp,perp); //  r^2 s^2 - (s x f')^2
   if (c < 0.f) return;
 
-  float td = sqrt(c * ra);
+  const float td = sqrt(c * ra);
   const float tube_t0 = ts - td;
   const float tube_t1 = ts + td;
 
@@ -73,27 +73,32 @@ void Cylinders_doIntersect(Cylinders *self)
   const float t1 = min(cap_t1,tube_t1);
   if (t0 > t1) return;
 
+  // normals always point outwards
   float hit_t;
-  bool  hitCap;
+  vec3f objectN;
+  bool  hitFromInside = false;
   if (ray_tmin <= t0 && t0 <= ray_tmax) {
     // front side hit:
-    hit_t  = t0;
-    hitCap = (t0 == cap_t0);
-    td     = -td;
+    hit_t   = t0;
+    objectN = (t0 == cap_t0)
+      ? ((cap_t0 == cap_t_v0) ? -s : s)
+      : (-td * d - fp - (hit_t * sd - sf) / s2 * s);
   } else if (ray_tmin <= t1 && t1 <= ray_tmax) {
-    hit_t  = t1;
-    hitCap = (t0 == cap_t1);
+    // ray starts inside, and hits the back side
+    hit_t   = t1;
+    hitFromInside = true;
+    objectN = (t1 == cap_t1)
+      ? ((cap_t1 == cap_t_v1) ? s : -s)
+      : (td * d - fp - (hit_t * sd - sf) / s2 * s);
   } else
     return;
   if (hitOnInvisibleSide(hit_t)) return;
 
-  const float hit_surf_u = (hit_t * sd - sf) * 1.f/(s2);
-  const vec3f objectN
-    = normalize(hitCap
-                ? ((cap_t0 == cap_t_v0) ? -s : s)
-                : (td * d - fp - hit_surf_u * s));
+  objectN = normalize(objectN);
+  // shift away from the surface, to the side that the ray is on
   const vec3f objectP
-    = (ray_org + hit_t * ray_dir) + 1e-4f * objectN;
+    = (ray_org + hit_t * ray_dir)
+    + (hitFromInside ? -1e-4f : 1e-4f) * objectN;
 
   SegmentInterpolator interpolator;
   interpolator.idx    = idx;
