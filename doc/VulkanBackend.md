@@ -164,6 +164,23 @@ expect after averaging 64 frames:
   order of traversal differ. Comparing OptiX to CPU shows how much noise to
   expect.
 
+For real scenes run the `tbench-barney` benchmark suite. This needs `hsOffline`
+from hayStack's `main` branch (older ones do not have `--measure-frames`):
+
+```sh
+LD_LIBRARY_PATH=<barney build dir>:$LD_LIBRARY_PATH \
+  ./tbench.py -g default -d barney_vulkan,barney_optix \
+  -o <output dir> -D HAYSTACK=<hayStack build dir>/hsOffline
+```
+
+"ok" in there only means that the program did not fail, so do look at the
+images. OptiX and CUDA denoise, vulkan does not, and that can hide real
+differences: to compare the images, run the commands again with
+`-spp 256 --no-denoise`. All 21 tests of the `default` group are then within
+0.2% of OptiX in mean color. The gold images of scenes with environment maps
+show that map in the background, and the one of `vmd-ribo` has transparent
+surfaces; the current images do not, on any backend.
+
 ### 4. Update the sync commit
 
 ...in the table at the top, in the same commit as the port.
@@ -351,19 +368,25 @@ the hit is known to be accepted.
 
 ### Performance
 
-Milliseconds per frame on a RTX 4070 laptop GPU, as of December 2026. These are
-for small test scenes, with one sample per pixel:
+Milliseconds per frame for some of the `tbench-barney` tests, in `full` mode
+(mostly 1600x1200), on a RTX 4070 laptop GPU with 8GB, as of December 2026.
+OptiX is with its denoiser off, because vulkan does not have one:
 
-| Scene | Vulkan | OptiX |
-|---|---|---|
-| Triangle meshes, 256x256 | 1.8 | 1.4 |
-| Physically based materials, 256x256 | 5.2 | 3.6 |
-| Physically based materials, 2048x2048 | 64 | 99 |
-| Structured volume, 256x256 | 2.2 | 1.3 |
-| Structured volume, 2048x2048 | 53 | 35 |
-| NanoVDB volume, 256x256 | 1.8 | 2.0 |
-| Unstructured hex mesh, 256x256 | 8.9 | 28 |
-| AMR, 256x256 | 11 | 11 |
+| Test | What is in it | Vulkan | OptiX |
+|---|---|---|---|
+| `bmw` | triangles | 38 | 31 |
+| `morgan-bistro` | triangles, many textures | 107 | 102 |
+| `ls` | instances, textures with alpha | 147 | 128 |
+| `dlaf-1m` | spheres | 44 | 33 |
+| `vasculature` | capsules | 79 | 109 |
+| `jets` | unstructured mesh | 177 | 371 |
+| `scivis` | unstructured mesh | 367 | 603 |
+| `chest_ct` | structured volume, 256x256x112 float | 313 | 111 |
+| `magnetic` | structured volume, 512x512x512 float | 371 | 139 |
+| `kingsnake` | structured volume, 1024x1024x795 uint8 | 684 | 183 |
+
+Structured volumes are the one thing that is a lot slower than in OptiX. These
+are 3D textures, which we have to filter in software.
 
 Add to that 3 to 4 seconds for the very first frame, while the driver compiles
 the ray tracing pipeline. The driver caches the result on disk.
