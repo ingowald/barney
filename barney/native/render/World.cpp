@@ -27,6 +27,7 @@ namespace BARNEY_NS {
       pld->quadLights = 0;
       pld->dirLights = 0;
       pld->pointLights = 0;
+      pld->spotLights = 0;
     }
     
     World::~World()
@@ -39,6 +40,7 @@ namespace BARNEY_NS {
         if (pld->quadLights)   rtc->freeMem(pld->quadLights);
         if (pld->dirLights)    rtc->freeMem(pld->dirLights);
         if (pld->pointLights)  rtc->freeMem(pld->pointLights);
+        if (pld->spotLights)   rtc->freeMem(pld->spotLights);
         if (pld->motionDeltas) rtc->freeMem(pld->motionDeltas);
         if (pld->instanceOrientations) rtc->freeMem(pld->instanceOrientations);
         if (instanceGroup) rtc->freeGroup(instanceGroup);
@@ -67,6 +69,9 @@ namespace BARNEY_NS {
       dd.pointLights
         = (PointLight::DD *)pld->pointLights;
       dd.numPointLights = pld->numPointLights;
+      dd.spotLights
+        = (SpotLight::DD *)pld->spotLights;
+      dd.numSpotLights = pld->numSpotLights;
       dd.envMapLight
         = envMapLight.light
         ? envMapLight.light->getDD(envMapLight.xfm)
@@ -128,6 +133,18 @@ namespace BARNEY_NS {
         rtc->copy(pld->pointLights,pointLights.data(),numBytes);
         pld->numPointLights = (int)pointLights.size();
       // }
+    }
+
+    void World::set(const std::vector<SpotLight::DD> &spotLights)
+    {
+      SetActiveGPU forDuration(device);
+      auto pld = &this->rtc;
+      auto rtc = device->rtc;
+      rtc->freeMem(pld->spotLights);
+      size_t numBytes = spotLights.size()*sizeof(spotLights[0]);
+      pld->spotLights = (SpotLight::DD*)rtc->allocMem(numBytes);
+      rtc->copy(pld->spotLights,spotLights.data(),numBytes);
+      pld->numSpotLights = (int)spotLights.size();
     }
 
     void World::set(EnvMapLight::SP envMapLight, const affine3f &xfm)
@@ -227,6 +244,7 @@ namespace BARNEY_NS {
       std::vector<QuadLight::DD> quadLights;
       std::vector<DirLight::DD>  dirLights;
       std::vector<PointLight::DD> pointLights;
+      std::vector<SpotLight::DD>  spotLights;
       std::pair<EnvMapLight::SP,affine3f> envLight;
 
       for (int i = 0; i < (int)instances.groups.size(); i++) {
@@ -248,6 +266,10 @@ namespace BARNEY_NS {
             pointLights.push_back(pointLight->getDD(instances.xfms[i]));
             continue;
           }
+          if (SpotLight::SP spotLight = light->as<SpotLight>()) {
+            spotLights.push_back(spotLight->getDD(instances.xfms[i]));
+            continue;
+          }
           if (EnvMapLight::SP el = light->as<EnvMapLight>()) {
             envLight = {el, instances.xfms[i]};
             continue;
@@ -259,6 +281,7 @@ namespace BARNEY_NS {
       set(quadLights);
       set(dirLights);
       set(pointLights);
+      set(spotLights);
     }
 
     /*! flattens the list of (user) instances into a list of rtc

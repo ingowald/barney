@@ -87,7 +87,6 @@ namespace BARNEY_NS {
       // if we only do alpha on frist frame this value is NOT
       // accumulated, so only scale rgb values
       (vec3f&)color *= accumScale;
-
 #else
       color *= accumScale;
 #endif
