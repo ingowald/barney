@@ -130,9 +130,12 @@ For CUDA/OptiX Acceleration, it also requires:
 
 For Vulkan Acceleration (see [doc/VulkanBackend.md](doc/VulkanBackend.md)), it instead requires:
 
-- `vulkanite` (https://github.com/vulkanite/vulkanite)
-
 - `slangc`, the slang compiler (https://shader-slang.org)
+
+- the Vulkan SDK
+
+- `vulkanite` (https://github.com/vulkanite/vulkanite). Gets pulled in as a git
+   submodule, no need to externally get and install.
 
 For AMD GPU (ROCm/HIP) Acceleration, it instead requires:
 

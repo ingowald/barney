@@ -10,3 +10,7 @@
 [submodule "submodules/embree"]
 	path = submodules/embree
 	url = https://github.com/embree/embree
+[submodule "submodules/vulkanite"]
+	path = submodules/vulkanite
+	url = https://github.com/vulkanite/vulkanite
+	branch = iw/device-local-buffers

@@ -36,4 +36,10 @@ target_link_libraries(barney_rtc_vulkan
 target_include_directories(barney_rtc_vulkan PUBLIC
   ${CMAKE_CURRENT_LIST_DIR}
 )
+# other dependencies (e.g., anari) may well be installed into a directory
+# that has another version of vulkanite's headers, so make sure that the one
+# cmake found comes first
+target_include_directories(barney_rtc_vulkan BEFORE PRIVATE
+  $<TARGET_PROPERTY:vulkanite::vulkanite,INTERFACE_INCLUDE_DIRECTORIES>
+)
 rtc_library_properties(barney_rtc_vulkan)

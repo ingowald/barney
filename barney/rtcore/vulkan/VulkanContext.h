@@ -82,6 +82,10 @@ namespace BARNEY_NS {
       /*! memcpy where either pointer can be a host or device address */
       void copy(void *dst, const void *src, size_t numBytes);
       void memset(void *dst, int value, size_t numBytes);
+      /*! copies from device to host, through a staging buffer; offset
+          is that of src in its allocation */
+      void readBack(uint8_t *dst, const Allocation *src,
+                    size_t offset, size_t numBytes);
 
       // ------------------------------------------------------------------
       // compute
@@ -139,6 +143,9 @@ namespace BARNEY_NS {
       VKNMissProg missProg = 0;
       void  *kernelArgs = 0;
       size_t kernelArgsCapacity = 0;
+      /*! host memory that readBack() has the device write to */
+      VKNBuffer staging = 0;
+      size_t    stagingCapacity = 0;
       void  *launchParams = 0;
       size_t launchParamsCapacity = 0;
     };

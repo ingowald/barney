@@ -24,6 +24,20 @@ namespace BARNEY_NS {
         source and target are on the device */
     enum { MIN_DEVICE_COPY = 64*1024 };
 
+    /*! the host can read from device memory, but only at a rate that
+        makes it worth using a staging buffer for anything larger than
+        this */
+    enum { MIN_STAGED_READ = 4*1024 };
+    /*! larger reads get done in multiple chunks of this size */
+    enum { MAX_STAGING_SIZE = 64*1024*1024 };
+
+    /*! arguments of the rtcCopyWords kernel, see slang/util.slang */
+    struct CopyWordsArgs {
+      uint64_t dst;
+      uint64_t src;
+      uint32_t numWords;
+    };
+
     static VKNDriverInstance getDriverInstance()
     {
       static VKNDriverInstance instance = []() {
@@ -115,15 +129,18 @@ namespace BARNEY_NS {
     {
       if (numBytes == 0) return nullptr;
       Lock lock(mutex);
+      // readBack() copies entire words
+      const size_t paddedSize = (numBytes+3) & ~size_t(3);
       Allocation alloc;
       alloc.numBytes = numBytes;
-      alloc.buffer   = vknDeviceBufferCreate(vkn,numBytes,initData);
+      alloc.buffer   = vknDeviceBufferCreate(vkn,paddedSize,nullptr);
       if (!alloc.buffer)
         throw std::runtime_error
           ("#barney.vulkan: could not allocate "
            +std::to_string(numBytes)+" bytes of device memory");
       alloc.begin    = (uint64_t)vknBufferGetPointer(alloc.buffer);
       allocations[alloc.begin] = alloc;
+      if (initData) copy((void *)alloc.begin,initData,numBytes);
       return (void *)alloc.begin;
     }
 
@@ -174,15 +191,17 @@ namespace BARNEY_NS {
       if (dstAlloc && srcAlloc && dstAlloc != srcAlloc
           && wordAligned && numBytes >= MIN_DEVICE_COPY
           && numBytes/4 <= 0x7fffffffu) {
-        struct {
-          void       *dst;
-          const void *src;
-          uint32_t    numWords;
-        } args = { dst, src, uint32_t(numBytes/4) };
+        CopyWordsArgs args
+          = { (uint64_t)dst, (uint64_t)src, uint32_t(numBytes/4) };
         launchKernel("rtcCopyWords",
                      vec3ui(divRoundUp(args.numWords,1024u),1,1),
                      vec3ui(1024,1,1),
                      &args,sizeof(args));
+        return;
+      }
+
+      if (srcAlloc && !dstAlloc && numBytes >= MIN_STAGED_READ) {
+        readBack((uint8_t *)dst,srcAlloc,srcOfs,numBytes);
         return;
       }
 
@@ -198,6 +217,44 @@ namespace BARNEY_NS {
       memmove(d,s,numBytes);
       if (srcAlloc && srcAlloc != dstAlloc) vknBufferUnmap(srcAlloc->buffer);
       if (dstAlloc) vknBufferUnmap(dstAlloc->buffer);
+    }
+
+    void VulkanContext::readBack(uint8_t *dst,
+                                 const Allocation *src,
+                                 size_t offset,
+                                 size_t numBytes)
+    {
+      while (numBytes > 0) {
+        // the kernel can only copy entire words
+        const size_t skip = offset & 3;
+        const size_t chunkSize
+          = std::min(numBytes,size_t(MAX_STAGING_SIZE)-skip);
+        const size_t stagedSize = (skip+chunkSize+3) & ~size_t(3);
+        if (stagingCapacity < stagedSize) {
+          if (staging) vknBufferDestroy(staging);
+          stagingCapacity = 0;
+          staging = vknHostPinnedBufferCreate(vkn,stagedSize,nullptr);
+          if (!staging)
+            throw std::runtime_error
+              ("#barney.vulkan: could not allocate staging buffer");
+          stagingCapacity = stagedSize;
+        }
+
+        CopyWordsArgs args;
+        args.dst      = (uint64_t)vknBufferGetPointer(staging);
+        args.src      = src->begin + offset - skip;
+        args.numWords = uint32_t(stagedSize/4);
+        launchKernel("rtcCopyWords",
+                     vec3ui(divRoundUp(args.numWords,1024u),1,1),
+                     vec3ui(1024,1,1),
+                     &args,sizeof(args));
+        memcpy(dst,(const uint8_t *)vknBufferMap(staging)+skip,chunkSize);
+        vknBufferUnmap(staging);
+
+        dst      += chunkSize;
+        offset   += chunkSize;
+        numBytes -= chunkSize;
+      }
     }
 
     void VulkanContext::memset(void *dst, int value, size_t numBytes)

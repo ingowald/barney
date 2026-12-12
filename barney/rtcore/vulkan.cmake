@@ -12,9 +12,37 @@
 
 message("#barney: enabling vulkan backend (via vulkanite)")
 
-find_package(vulkanite REQUIRED)
-# barney's other directories also need to link to this
-set_target_properties(vulkanite::vulkanite PROPERTIES IMPORTED_GLOBAL TRUE)
+if (BARNEY_USE_SYSTEM_VULKANITE)
+  find_package(vulkanite REQUIRED)
+  # barney's other directories also need to link to this
+  set_target_properties(vulkanite::vulkanite PROPERTIES IMPORTED_GLOBAL TRUE)
+
+  # we need a vulkanite that has vknHostPinnedBufferCreate(); its version
+  # number doesn't tell.
+  get_target_property(vulkanite_include_dirs vulkanite::vulkanite
+    INTERFACE_INCLUDE_DIRECTORIES)
+  foreach(dir ${vulkanite_include_dirs})
+    if (EXISTS ${dir}/vulkanite/vulkanite.h)
+      file(STRINGS ${dir}/vulkanite/vulkanite.h has_host_pinned_buffers
+        REGEX "vknHostPinnedBufferCreate")
+      if (NOT has_host_pinned_buffers)
+        message(FATAL_ERROR
+          "#barney: the vulkanite found in ${vulkanite_DIR} is too old. "
+          "Please use the version in submodules/vulkanite "
+          "(BARNEY_USE_SYSTEM_VULKANITE=OFF), see doc/VulkanBackend.md")
+      endif()
+    endif()
+  endforeach()
+else()
+  if (NOT EXISTS ${PROJECT_SOURCE_DIR}/submodules/vulkanite/CMakeLists.txt)
+    message(FATAL_ERROR "#barney: submodules/vulkanite is missing. Please run "
+      "'git submodule update --init --recursive'")
+  endif()
+  # vulkanite has this on by default. can still be enabled by the user
+  set(VKN_VALIDATION_ENABLED OFF CACHE BOOL "Enable Vulkan Validation Layer?")
+  add_subdirectory(${PROJECT_SOURCE_DIR}/submodules/vulkanite
+    builddir_vulkanite EXCLUDE_FROM_ALL)
+endif()
 
 # same hint variable (and program name) that vulkanite uses
 find_program(CMAKE_SLANG_COMPILER slangc)

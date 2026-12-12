@@ -4,12 +4,17 @@ The `vulkan` backend runs barney through [vulkanite](https://github.com/vulkanit
 with all device code written in [slang](https://shader-slang.org). It is
 developed on branch `iw/vulkan`, which branched off `iw/kill-multi-rtc`.
 
-To build it, install vulkanite and the slang compiler (`slangc`; developed with
-version 2026.1.1), make sure cmake can find both (`CMAKE_PREFIX_PATH`,
-`CMAKE_SLANG_COMPILER`), and run cmake. On this branch
-`BARNEY_BACKEND_VULKAN` is the only backend that is on by default; turn on
-others explicitly. See [performance](#performance) for a change to vulkanite
-that makes a large difference.
+To build it you need the slang compiler (`slangc`; developed with version
+2026.1.1), the Vulkan SDK, cmake 4.0 or newer (vulkanite requires that), and
+the submodules:
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build && cmake --build build --parallel
+```
+
+On this branch `BARNEY_BACKEND_VULKAN` is the only backend that is on by
+default; turn on others explicitly.
 
 All other backends compile the same `.cu`/`.h` files. Slang cannot do that, so
 **this backend has its own copy of all device code**, in `barney/native/slang/`.
@@ -25,6 +30,45 @@ hand. This document is the guide for doing that.
 
 Update the commit above whenever newer upstream changes have been ported. It is
 the starting point for the next port.
+
+## Which vulkanite this uses
+
+Vulkanite is a submodule, so the commit that git has for `submodules/vulkanite`
+is always the one that belongs to this version of barney:
+
+| | |
+|---|---|
+| Repository | https://github.com/vulkanite/vulkanite |
+| **Branch** | `iw/device-local-buffers` |
+| **Commit** | `817103a` ("put device buffers into device memory; add host pinned buffers") |
+| Version | 0.8.0 (that is also what `main` calls itself, so the number does not tell them apart) |
+| Based on | `main` at `4e0a320` |
+
+What barney needs from that branch that is not in `main`:
+
+- `vknDeviceBufferCreate()` creates buffers in device memory. In `main` these
+  are in system memory, which makes rendering up to 95x slower, and launches so
+  slow that the driver can abort them ("device lost") if the GPU is also busy
+  with something else.
+- `vknHostPinnedBufferCreate()`, for reading results back to the host.
+
+Once that branch got merged, change the submodule to `main`.
+
+`BARNEY_USE_SYSTEM_VULKANITE=ON` uses an installed vulkanite instead, for
+developing vulkanite itself. That has to be one with the changes above; cmake
+checks for that.
+
+To change vulkanite: commit to a branch in the vulkanite repository and push
+that, then in barney
+
+```sh
+git submodule update --remote submodules/vulkanite   # latest of its branch
+git add submodules/vulkanite
+```
+
+**Any commit that changes `submodules/vulkanite` (or its branch in
+`.gitmodules`) must also update the table above**, and the list below it.
+Compare to `git submodule status submodules/vulkanite` if in doubt.
 
 ## Porting new upstream changes
 
@@ -176,7 +220,7 @@ have to get unique names before either can be ported.
 
 These are where to expect merge conflicts:
 
-- `CMakeLists.txt`, `barney/barneyConfig.h.in`, `barney/native/CMakeLists.txt`,
+- `.gitmodules`, `CMakeLists.txt`, `barney/barneyConfig.h.in`, `barney/native/CMakeLists.txt`,
   `barney/anari/MultiDeviceLibrary.cpp`: the new backend, and its test
 - `umesh/mc/UMeshCuBQLSampler.cu`, `amr/BlockStructuredCuBQLSampler.cu`: build
   the BVH through `rtc::buildCuBQL`
@@ -188,11 +232,7 @@ Two things to think about before merging `iw/vulkan` into any other branch:
 
 - The default backend: this branch turns off OptiX, and turns on vulkan.
 - The github workflows do not set `BARNEY_BACKEND_VULKAN`, and do not install
-  vulkanite. They only run for `main`.
-
-`barney/anari/json/vulkan/` is a copy of `json/cpu/`, and
-`barney/anari/pre_generated_queries/vulkan/` gets generated from that. If
-upstream changes those for the other backends, do the same for vulkan.
+  the slang compiler. They only run for `main`.
 
 ## How it works
 
@@ -284,25 +324,31 @@ the hit is known to be accepted.
 
 ### Performance
 
-As of vulkanite 0.8.0 (`4e0a320`), all of its device buffers are in *system*
-memory: `DeviceBuffer` in `vulkanite/Buffer.cpp` allocates with
-`VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT`. Replacing that with
-`VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT` puts them into device
-memory that the host can still map. Milliseconds per frame, for 256x256 pixels
-on a RTX 4070 laptop GPU:
+Milliseconds per frame on a RTX 4070 laptop GPU, as of December 2026. These are
+for small test scenes, with one sample per pixel:
 
-| Scene | vulkanite as is | with that change | OptiX |
-|---|---|---|---|
-| Triangle meshes, depth of field | 155 | 1.7 | 1.7 |
-| Physically based materials | 179 | 5.0 | 4.1 |
-| Structured volume | 111 | 2.2 | 1.7 |
+| Scene | Vulkan | OptiX |
+|---|---|---|
+| Triangle meshes, 256x256 | 1.8 | 1.4 |
+| Physically based materials, 256x256 | 5.2 | 3.6 |
+| Physically based materials, 2048x2048 | 64 | 99 |
+| Structured volume, 256x256 | 2.2 | 1.3 |
+| Structured volume, 2048x2048 | 53 | 35 |
+| NanoVDB volume, 256x256 | 1.8 | 2.0 |
+| Unstructured hex mesh, 256x256 | 8.9 | 28 |
+| AMR, 256x256 | 11 | 11 |
 
-That change is *not* part of vulkanite. Things to consider for it: the host
-reads such memory very slowly, and without resizable BAR there is only 256MB of
-it.
+Add to that 3 to 4 seconds for the very first frame, while the driver compiles
+the ray tracing pipeline. The driver caches the result on disk.
 
-The first frame can take several seconds, while the driver compiles the ray
-tracing pipeline. It caches the result on disk.
+Buffers are in device memory that the host can map. Having the host write to
+those is fine, but reading from them is extremely slow (several seconds for a
+2048x2048 frame). `VulkanContext::copy()` therefore has the device copy to a
+host pinned staging buffer first. Do not read from `vknBufferMap()` directly.
+
+Without resizable BAR there is only 256MB of such memory, and everything beyond
+that goes into system memory, which is slow. Getting around that would require
+vulkanite to upload through staging buffers, too.
 
 ## Intentional differences
 
