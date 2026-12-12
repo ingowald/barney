@@ -94,7 +94,7 @@ option(BARNEY_AUTO_GENERATE_QUERIES "auto-generate the anari device queries"
 # versions of cuBQL within the same cmake build dir).
 # ==================================================================
 if ((BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT) AND (BARNEY_BACKEND_OPTIX OR BARNEY_BACKEND_CUDA))
-  message(FATAL_ERROR "Cannot enable both HIP and CUDA back-end in the same build directory")
+#  message(FATAL_ERROR "Cannot enable both HIP and CUDA back-end in the same build directory")
 endif()
 
 if (BARNEY_BACKEND_HIP OR BARNEY_BACKEND_HIPRT)
