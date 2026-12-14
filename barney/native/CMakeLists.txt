@@ -130,6 +130,8 @@ set(HOST_SOURCES
   light/DirLight.cu
   light/PointLight.h
   light/PointLight.cu
+  light/SpotLight.h
+  light/SpotLight.cu
   light/QuadLight.h
   light/QuadLight.cu
   light/EnvMap.h

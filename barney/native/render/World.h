@@ -48,6 +48,7 @@ namespace BARNEY_NS {
       void set(const std::vector<QuadLight::DD> &quadLights);
       void set(const std::vector<DirLight::DD> &dirLights);
       void set(const std::vector<PointLight::DD> &pointLights);
+      void set(const std::vector<SpotLight::DD> &spotLights);
       void set(EnvMapLight::SP envMapLight, const affine3f &xfm);
       void setMotionDeltas(const std::vector<affine3f> &deltas);
       void setInstanceOrientations(const std::vector<affine3f> &transforms);
@@ -99,6 +100,8 @@ namespace BARNEY_NS {
         int numDirLights = 0;
         PointLight::DD *pointLights = 0;
         int numPointLights = 0;
+        SpotLight::DD *spotLights = 0;
+        int numSpotLights = 0;
         float *instanceOrientations = nullptr;
         affine3f *motionDeltas = 0;
         int numMotionDeltas = 0;

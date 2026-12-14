@@ -176,9 +176,13 @@ namespace BARNEY_NS {
           if (FromEnv::logQueues) 
             std::cout << "-------------------- new generation " << generation << " ----------------------" << std::endl;
 
-          bool needHitIDs = fb->needHitIDs() && (generation==0);
+          /* the hitIDs buffer carries both the IDs and the
+             (non-stochastic) depth value, so trace has to fill it if
+             either of those channels is requested */
+          bool needHitIDBuffer
+            = (fb->needHitIDs() || fb->needDepth()) && (generation==0);
           uint32_t rngSeed = fb->accumID*16+generation;
-          traceRaysGlobally(worlds,rngSeed,needHitIDs);
+          traceRaysGlobally(worlds,rngSeed,needHitIDBuffer);
 
           shadeRaysLocally(renderers, worlds, camera, fb, generation, rngSeed);
 

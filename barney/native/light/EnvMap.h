@@ -42,6 +42,10 @@ namespace BARNEY_NS {
         rtc::TextureObject  texture = 0;
         vec2i               dims;
         float               scale;
+        /*! whether primary rays may see the env map; if not (or if the
+          renderer has an explicitly specified background) they see
+          the background. Illumination is not affected */
+        bool                visible = true;
         const float        *cdf_y = 0;
         const float        *allCDFs_x = 0;
       };
@@ -55,6 +59,7 @@ namespace BARNEY_NS {
       /*! @{ parameter set/commit interface */
       void commit() override;
       bool set1f(const std::string &member, const float &value) override;
+      bool set1i(const std::string &member, const int &value) override;
       bool set2i(const std::string &member, const vec2i &value) override;
       bool set3f(const std::string &member, const vec3f &value) override;
       bool setObject(const std::string &member, const Object::SP &value) override;
@@ -86,6 +91,7 @@ namespace BARNEY_NS {
         vec3f       direction { 1.f, 0.f, 0.f };
         vec3f       up        { 0.f, 0.f, 1.f };
         float       scale = 1.f;
+        bool        visible = true;
       } params;
       Texture::SP texture;
 

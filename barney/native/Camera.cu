@@ -71,7 +71,10 @@ namespace BARNEY_NS {
       vec3f position  { 0, 0, 0 };
       vec3f direction { 0, 0, 1 };
       vec3f up        { 0, 1, 0 };
-      float aspect    = 1.f;
+      /*! width/height ratio; 0 (the default) means 'use the frame
+          buffer's aspect ratio', which is what native barney apps
+          that never set it get. The anari device always sets it. */
+      float aspect    = 0.f;
       float fovy      = 60.f;
       float focusDistance  = 0.f;
       float apertureRadius = 0.f;
@@ -147,6 +150,7 @@ namespace BARNEY_NS {
       dd.perspective.focusDistance = focusDistance;
       dd.perspective.apertureRadius = apertureRadius;
       dd.perspective.nearClip = nearClip;
+      dd.perspective.aspect = aspect;
       commitBaseDeviceData();
     }
     

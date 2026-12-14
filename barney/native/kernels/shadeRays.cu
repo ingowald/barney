@@ -42,18 +42,7 @@ namespace BARNEY_NS {
           needed for generation==0, as only this generation will ever
           write that channel */
       const float alpha
-        =
-#if 1
-        /* if alpha channel is supposed to be used by the app for
-           compositing reasons it should match the hitID channels'
-           decision on whether teh ray did or did not hit anything,
-           _not_ the output of the possibly stochastic decision on
-           whether a semi-transparent hit was or wasn't accepted
-           during trace */
-        (hitIDs && hitIDs[tid].primID >= 0)
-#else
-        ray.hadHit()
-#endif
+        = ray.hadHit()
         ? /* alpha is always 1 if we hit something - _any_thing */1.f
         : /* if no't hit, alpha comes from background*/state.miss.alpha;
       const float incomingZ = ray.tMax;

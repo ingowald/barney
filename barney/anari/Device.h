@@ -110,9 +110,16 @@ namespace BARNEY_NS {
                                       const std::vector<int> &gpuIDs);
       virtual void initMPI() { /* nothing by default, mpidev can override */};
 
+      /*! null-terminated list of extensions this device supports;
+          built once, from extensionList() */
       const char **extensions() override;
 
     protected:
+      /*! the extensions a regular barney device on this backend
+          supports, without terminating nullptr; derived devices start
+          from this and add their own */
+      static std::vector<const char *> extensionList();
+
       void initDevice();
       void deviceCommitParameters() override;
       int deviceGetProperty(const char *name,

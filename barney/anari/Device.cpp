@@ -10,6 +10,7 @@
 // std
 #include <cstring>
 
+#include "anari/Extensions.h"
 #include "generated_queries.h"
 
 namespace BARNEY_NS {
@@ -396,7 +397,7 @@ namespace BARNEY_NS {
     {
       std::string_view prop = name;
       if (prop == "extension" && type == ANARI_STRING_LIST) {
-        helium::writeToVoidP(mem, query_extensions());
+        helium::writeToVoidP(mem, extensions());
         return 1;
       } else if (prop == "barney" && type == ANARI_BOOL) {
         helium::writeToVoidP(mem, true);
@@ -425,9 +426,20 @@ namespace BARNEY_NS {
       return ctx;
     }
 
+    std::vector<const char *> BarneyDevice::extensionList()
+    {
+      std::vector<const char *> list = commonExtensions();
+      if (backendIsCUDA) {
+        list.push_back("ANARI_NV_FRAME_BUFFERS_CUDA");
+        list.push_back("ANARI_BN_TETHERED_MULTI_GPU");
+      }
+      return list;
+    }
+
     const char **BarneyDevice::extensions() 
     {
-      return query_extensions();
+      static std::vector<const char *> list = nullTerminated(extensionList());
+      return list.data();
     }
     
     extern "C" barney::BarneyBaseDevice *                               

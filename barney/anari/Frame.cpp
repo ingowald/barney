@@ -279,6 +279,7 @@ namespace BARNEY_NS {
                      uint32_t *height,
                      ANARIDataType *pixelType)
     {
+      deviceState()->commitBuffer.flush();
       wait();
 
       if (deviceState()->slot != 0) {

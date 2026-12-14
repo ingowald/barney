@@ -4,15 +4,15 @@
 
 #pragma once
 
-#include "anari/multiGPU/Device.h"
+#include "anari/autoReplicate/Device.h"
 #include "helium/BaseObject.h"
 #include <vector>
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
-      /*! mix-in for every object created on a multiGPU::Device: keeps
+      /*! mix-in for every object created on an autoReplicate::Device: keeps
           that object's per-GPU child objects (one per slot, each
           living on that slot's child device), and knows how to
           forward the object's parameters to them */
@@ -21,8 +21,8 @@ namespace BARNEY_NS {
         virtual ~Proxy();
 
         /*! returns the child object on the given slot for the given
-            (multiGPU-device) object; null for null objects. throws if
-            the object was not created by a multiGPU device */
+            (autoReplicate-device) object; null for null objects. throws if
+            the object was not created by an autoReplicate device */
         static ANARIObject childOf(helium::BaseObject *object, int slot);
 
         /*! sets (and commits) the given object's current (committed)
@@ -42,7 +42,7 @@ namespace BARNEY_NS {
         std::vector<ANARIObject> const children;
       };
 
-      /*! a generic object on a multiGPU::Device - camera, geometry,
+      /*! a generic object on an autoReplicate::Device - camera, geometry,
           material, world, etc - that does nothing but capture its
           parameters, and forward those to its per-GPU children */
       struct Object : public helium::BaseObject, public Proxy

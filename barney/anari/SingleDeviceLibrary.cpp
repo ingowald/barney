@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "anari/Device.h"
-#include "anari/multiGPU/Device.h"
+#include "anari/autoReplicate/Device.h"
 // anari
 #include "anari/backend/LibraryImpl.h"
 #if BARNEY_MPI
@@ -54,6 +54,7 @@ namespace BARNEY_NS {
 
       
       ANARIDevice newDevice(const char *subtype) override;
+      const char **getDeviceSubtypes() override;
       const char **getDeviceExtensions(const char *deviceType) override;
     };
 
@@ -82,11 +83,11 @@ namespace BARNEY_NS {
 #endif
       }
       
-      if (subType == "multiGPU") {
+      if (subType == "autoReplicate") {
         try {
-          return (ANARIDevice) new multiGPU::Device(this_library(), subType);
+          return (ANARIDevice) new autoReplicate::Device(this_library(), subType);
         } catch (std::exception &e) {
-          std::cout << "could not create barney multiGPU device '" << TOSTRING(BARNEY_NS)
+          std::cout << "could not create barney autoReplicate device '" << TOSTRING(BARNEY_NS)
                     << ": " << e.what() << std::endl;
           return (ANARIDevice)0;
         }
@@ -99,6 +100,21 @@ namespace BARNEY_NS {
                   << ": " << e.what() << std::endl;
         return (ANARIDevice)0;
       }
+    }
+
+    /*! the device subtypes newDevice() can create; must be kept in
+        sync with newDevice() */
+    const char **BarneyLibrary::getDeviceSubtypes()
+    {
+      static const char *subtypes[] = {
+        "default",
+        "autoReplicate",
+#if BARNEY_MPI
+        "mpi",
+#endif
+        nullptr
+      };
+      return subtypes;
     }
 
     const char **BarneyLibrary::getDeviceExtensions(const char *subType)

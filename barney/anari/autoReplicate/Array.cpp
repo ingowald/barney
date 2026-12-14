@@ -2,13 +2,13 @@
 // CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "anari/multiGPU/Array.h"
+#include "anari/autoReplicate/Array.h"
 #include "anari/frontend/type_utility.h"
 #include <cstring>
 
 namespace BARNEY_NS {
   namespace anari {
-    namespace multiGPU {
+    namespace autoReplicate {
 
       // ==================================================================
       // DataArray
