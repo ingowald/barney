@@ -77,6 +77,7 @@ TCRT_SCENE=nasa LD_LIBRARY_PATH=$ROOT/install-gb/opt/lib:$ROOT/install/lib \
 | `frameprof.sh TAG` | ncu `--set full` of one frame (all kernels), SOL table (`GRID="4 4 2800 1400"` for 125M) |
 | `capture_profiles.sh JOBID` | the shareable nsys (1 and 4 GPU) + ncu captures |
 | `weak.sh`, `scale.sh` | frame time vs triangles / grid |
+| `build_ucx_cuda.sh` | UCX 1.20 with CUDA into `$ROOT/deps/ucx120-cuda`: the cluster's Open MPI/UCX are not CUDA-aware, and MPI runs segfault on device-memory sends without it (`multinode/rank_wrap.sh` puts it first on the library path) |
 | `multinode/` | data-parallel multi-GPU runs (`native_run.sh`: system Open MPI 4.1.6, `srun --mpi=pmix`, NCCL 2.32 in `$ROOT/deps/nccl-2.32`; `ctr_*`: inside the NVHPC 25.7 container) |
 
 Analysis (`perf/analysis`): `stalls.py` / `cats.py` / `top_sass.py` (per-instruction
