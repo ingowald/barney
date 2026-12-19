@@ -40,16 +40,6 @@ namespace BARNEY_NS {
       /*! w11b SPEC: the trace launch params' numRays on the device (the
           generation's true ray count); null = use numRays */
       const int      *w11bCnt;
-      /*! w13a FUSE (gen 0 only): the w11c raster's per-slot keys (t bits
-          << 32 | soup slot, ~0 = miss) instead of hit records; the shade
-          resolves them and leaves them (and the piece counter) clean */
-      unsigned long long *w13Keys;
-      const float4       *w13TriV;
-      int                *w13Counter;
-      uint32_t            w13OneGeom;
-      /*! w13a BIGL: the raster's big-triangle list (count w13Counter[2]) */
-      const uint4        *w13Big;
-      int                 w13BigCap;
     };
 #if RTC_DEVICE_CODE
     /*! pixel (lx,ly) inside its 32x32 tile of the tile-local ray slot

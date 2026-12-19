@@ -15,8 +15,6 @@
 #include "native/render/ResolveLean.h"
 #include "native/render/CameraRay.h"
 #if BARNEY_RTC_CUDA
-# include "rtcore/cuda/W11cWorld.h"
-# include "native/kernels/W11cIsect.h"
 #endif
 #if BARNEY_RTC_CUDA
 # include "rtcore/cuda/W4bPdl.h"
@@ -186,10 +184,8 @@ __device__ __forceinline__ void storeStateQ(PathState *s, int i, const PathState
    gen>0 emits few rays) */
 /* DEFER (w10, RayQueue.h): G0 writes its shadow rays to deferQueue on
    counter d_deferPos instead of behind the bounce rays */
-/* W13 (w13a FUSE): gen-0 instance that resolves the w11c raster's keys
-   (its own instantiation: the other kernels are unchanged) */
 template<bool LAMBERT, bool FUSED, bool FIRST = false, bool SPLIT = false,
-         bool DEFER = false, bool W13 = false>
+         bool DEFER = false>
 BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface &rt,
     World::DD world,
     Renderer::DD renderer,
@@ -322,21 +318,12 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
 #else
   constexpr bool stageAll = false;
 #endif
-#if BARNEY_RTC_CUDA && BARNEY_W11C && BARNEY_W13A_FUSE && BARNEY_SHADE_HOIST_HIT && defined(__CUDA_ARCH__)
-  /* w13a FUSE: gen 0 after the w11c raster: hitRecords is unused, the
-     slot's raster key is resolved here (below, once the ray is known) */
-  const bool w13 = W13 && FIRST && cv.w13Keys != nullptr;
-  unsigned w13Mask = 0u;
-  uint32_t w13Tri = 0u;
-#else
-  constexpr bool w13 = false;
-#endif
 #if BARNEY_SHADE_HOIST_HIT
   // (before the ray loads: the staged ray load waits at a __syncwarp)
   uint2 h0 = {}, h1 = {}, h2 = {};
   const rtc::InstanceGroup::InstanceRecord *instRecs = nullptr;
 #if BARNEY_SHADE_STAGE_HIT && BARNEY_SHADE_WARP_APPEND && BARNEY_SHADE_STAGE_LOAD
-  if (camVirt && live == 0xffffffffu && !w13
+  if (camVirt && live == 0xffffffffu
 #if BARNEY_W4B_PDL
       && !w4bDone   // w4b: hit records via .cg loads (below)
 #endif
@@ -368,21 +355,6 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
        pointer below the primID / shadow-ray branches, which adds two
        dependent memory latencies to the resolve chain. Volatile asm
        cannot be sunk into a conditional block. */
-#if BARNEY_RTC_CUDA && BARNEY_W11C && BARNEY_W13A_FUSE && defined(__CUDA_ARCH__)
-    if (w13) {
-      // w13a: the raster key (lo = soup slot, hi = t bits) in h0 for now
-      asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];"
-                   : "=r"(h0.x), "=r"(h0.y) : "l"(cv.w13Keys + tid));
-      if (cv.w13BigCap) {
-        // w13a BIGL: which listed big triangles touch this warp's block
-        const int tileID = cv.tileLaunchOrder ? cv.tileLaunchOrder[tid >> 10] : (tid >> 10);
-        const vec2i lo = cv.tileDescs[tileID].lower;
-        const int wi = (tid & 1023) >> 5;
-        w13Mask = w11c::bigMask(cv.w13Big,cv.w13Counter+2,cv.w13BigCap,
-                                lo.x + (wi % 8)*4,lo.y + (wi / 8)*8,w13Tri);
-      }
-    } else
-#endif
 #if BARNEY_W4B_PDL
     if (w4bDone) {
       // written by the m3 still running: L2 only (see the poll above)
@@ -550,57 +522,6 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
    }
   } else
     ray = loadVec(readQueue.rays+tid);
-#if BARNEY_RTC_CUDA && BARNEY_W11C && BARNEY_W13A_FUSE && BARNEY_SHADE_HOIST_HIT && defined(__CUDA_ARCH__)
-  if (w13) {
-    /* w13a FUSE: as w11c::k_resolve: the soup slot's triangle test
-       against this slot's camera ray (CAMVIRT recomputes it bit-exactly
-       as generateRays wrote the hot record the raster tested) */
-    const unsigned long long keyStored = ((unsigned long long)h0.y << 32) | h0.x;
-    unsigned long long key = keyStored;
-    vec3f o(ray.org.x,ray.org.y,ray.org.z), d(ray.dir.x,ray.dir.y,ray.dir.z);
-    w11c::fixDir(d);
-    // w13a BIGL: the listed big triangles touching this warp's block
-    if (w13Mask)
-      key = w11c::bigMergeMask(w13Mask,w13Tri,cv.w13TriV,o,d,
-                               fminf(ray.tMax,3.402823466e38f),key);
-    if (keyStored != ~0ull) cv.w13Keys[tid] = ~0ull;   // clean for the next frame
-    if (key != ~0ull) {
-      const uint32_t prim = (uint32_t)key;
-      const float4 *tv = cv.w13TriV + 3*prim;
-      const float4 A = __ldg(tv+0), B = __ldg(tv+1), C = __ldg(tv+2);
-      float t, u, v;
-      w11c::isect(A,B,C,o,d,w11c::tieWord(A,B,C),3.402823466e38f,t,u,v);
-      h0 = make_uint2(__float_as_uint(u),__float_as_uint(v));
-      h1 = make_uint2(prim,W8_SOUP_FLAG
-                      | ((cv.w13OneGeom & 1u) ? 0u : __float_as_uint(A.w)));
-      h2 = make_uint2(0u,(uint32_t)(key >> 32));
-    } else {
-      h0 = make_uint2(0u,0u);
-      h1 = make_uint2(0xffffffffu,0u);
-      h2 = make_uint2(0xffffffffu,__float_as_uint(ray.tMax));
-    }
-    if (tid == 0) *cv.w13Counter = 0;
-    if (cv.w13OneGeom & 0x80000000u) {
-      // BN_W13A_FUSE=2: k_resolve also wrote the hit records
-      const uint2 *hp = (const uint2 *)(hitRecords + tid);
-      const uint2 r0 = hp[0], r1 = hp[1], r2 = hp[2];
-      const bool hit = (int)h1.x >= 0;
-      bool bad = (int)r1.x >= 0 ? (!hit || r0.x != h0.x || r0.y != h0.y
-                                   || r1.x != h1.x
-                                   || r1.y != (h1.y & 0x7fffffffu)
-                                   || r2.x != h2.x || r2.y != h2.y)
-                                : (hit || r2.y != h2.y);
-      if (bad) {
-        static __device__ unsigned w13Bad = 0;
-        if (atomicAdd(&w13Bad,1u) < 8)
-          printf("w13a FUSE mismatch slot %d: fused prim %d t %08x u %08x v %08x"
-                 " | k_resolve prim %d t %08x u %08x v %08x\n",tid,(int)h1.x,h2.y,
-                 h0.x,h0.y,(int)r1.x,r2.y,r0.x,r0.y);
-      }
-    }
-    h1.y &= 0x7fffffffu;
-  }
-#endif
 #if BARNEY_RTC_CUDA && BARNEY_W8_SOUPHIT && BARNEY_W8_EARLY && BARNEY_SHADE_HOIST_HIT
   /* w8: the soup slot of a (non-occlusion) hit, issued right after the
      ray/state loads instead of inside the resolve (behind the ray's
@@ -1069,7 +990,7 @@ __rtc_global BARNEY_SHADE_BOUNDS_L void _shadeRaysLambert(BARNEY_SHADE_PARAMS)
 #if BARNEY_SHADE_SPLIT_GEN0
 /*! generation 0 (staged queue I/O, accumulation RMW) */
 /* DEFER (w10): its shadow rays go to deferQueue on d_deferPos */
-template<bool SPLIT, bool DEFER = false, bool W13 = false>
+template<bool SPLIT, bool DEFER = false>
 __rtc_global BARNEY_SHADE_BOUNDS_FG0 void _shadeRaysFusedG0(BARNEY_SHADE_PARAMS,
     const LeanHitRecord *hitRecords,
     const void *accel,
@@ -1080,7 +1001,7 @@ __rtc_global BARNEY_SHADE_BOUNDS_FG0 void _shadeRaysFusedG0(BARNEY_SHADE_PARAMS,
     int *d_deferPos)
 {
 #if RTC_DEVICE_CODE
-  shadeRaysBody<BARNEY_SHADE_FUSED_LAMBERT,true,true,SPLIT,DEFER,W13>(BARNEY_SHADE_ARGS,
+  shadeRaysBody<BARNEY_SHADE_FUSED_LAMBERT,true,true,SPLIT,DEFER>(BARNEY_SHADE_ARGS,
                                                       hitRecords,accel,hitIDs,cv,
                                                       w4bDone,deferQueue,
                                                       d_deferPos);
@@ -1275,27 +1196,6 @@ void Context::shadeRaysLocally(Renderer *renderer,
           device->rtc->getTraceScratch(numRays*sizeof(LeanHitRecord));
         CamVirtArgs cv{devFB->tileDescs,devFB->tileLaunchOrder,
                        fb->renderPixels,nullptr};
-#if BARNEY_W11C && BARNEY_W13A_FUSE
-        {
-          // w13a FUSE: the w11c raster left keys instead of hit records
-          rtc::w11c::Frame &wf = rtc::w11c::frame(device->rtc);
-          if (wf.fusedPending) {
-            wf.fusedPending = false;
-            if (generation != 0)
-              throw std::runtime_error("w13a: raster keys pending outside gen 0");
-            cv.w13Keys = wf.keys; cv.w13TriV = wf.triV;
-            cv.w13Counter = wf.counter; cv.w13OneGeom = wf.oneGeom;
-            cv.w13Big = wf.bigList; cv.w13BigCap = wf.bigCap;
-#if BARNEY_SHADE_SPLIT_GEN0
-            kern = (w10G0
-              ? (sp ? &_shadeRaysFusedG0<true,true,true> : &_shadeRaysFusedG0<false,true,true>)
-              : (sp ? &_shadeRaysFusedG0<true,false,true> : &_shadeRaysFusedG0<false,false,true>));
-#else
-# error "w13a FUSE needs BARNEY_SHADE_SPLIT_GEN0 (BARNEY_W13A_FUSE=0)"
-#endif
-          }
-        }
-#endif
 #if BARNEY_W11B_SPEC
         if (konly && generation > 0 && w11bSpecOn())
           cv.w11bCnt = (const int *)((const char *)device->traceRays->d_lpData

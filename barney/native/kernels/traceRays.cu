@@ -13,7 +13,6 @@
 #include <chrono>
 #if BARNEY_RTC_CUDA
 # include "rtcore/cuda/ProgramInterface.h"
-# include "native/kernels/W11cRaster.h"
 # include "rtcore/cuda/W4bPdl.h"
 #endif
 
@@ -263,44 +262,6 @@ namespace BARNEY_NS {
             t_launch[which] = std::chrono::high_resolution_clock::now();
 #endif
 
-#if BARNEY_RTC_CUDA && BARNEY_W11C
-            /* w11c: gen-0 primary visibility by ray raster (W11cRaster.h)
-               instead of the m3q launch; mode 2 runs both and compares */
-            bool w11cDone = false;
-#if BARNEY_W4B_PDL
-            if (currentGeneration == 0)
-              rtc::w4b::state(device->rtc->stream).w11cGen0 = false;
-#endif
-            const rtc::TraceInterface::HitRecord *w11cMine = 0;
-            if (nb && currentGeneration == 0 && w11c::mode()
-                && dd.splitTrace == 3 && dd.deferResolve && dd.raySplit
-                && BARNEY_RAY_SPLIT >= 2 && BARNEY_W8_SOUPHIT
-                && dd.generation == 0) {
-              using HR = rtc::TraceInterface::HitRecord;
-              HR *hr = 0;
-              if (w11c::mode() == 2) {
-                static HR *buf = 0; static size_t cap = 0;
-                if ((size_t)nb*bs > cap) {
-                  if (buf) cudaFree(buf);
-                  cap = (size_t)nb*bs; cudaMalloc(&buf,cap*sizeof(HR));
-                }
-                hr = buf;
-              } else
-                hr = (HR *)device->rtc->getTraceScratch((size_t)nb*bs*sizeof(HR));
-              const bool ok = w11c::run(device->rtc,(const void *)dd.accel,
-                                        (const void *)dd.rays,dd.numRays,hr);
-              if (ok && w11c::mode() == 2) w11cMine = hr;
-              else w11cDone = ok;
-#if BARNEY_W4B_PDL
-              rtc::w4b::state(device->rtc->stream).w11cGen0 = w11cDone;
-              // no m3 launch published chunks: the gen-0 fused shade must
-              // not consume a stale count (w11c verify)
-              if (w11cDone) rtc::w4b::state(device->rtc->stream).pending = 0;
-#endif
-            }
-            if (w11cDone) {}
-            else
-#endif
             if (nb && prepared)
               device->traceRays->launchPrepared(vec2i(bs,nb),&dd);
             else if (nb)
@@ -308,13 +269,6 @@ namespace BARNEY_NS {
                                            always have 1024 in width: */
                                         vec2i(bs,nb),
                                         &dd);
-#if BARNEY_RTC_CUDA && BARNEY_W11C
-            if (w11cMine)
-              w11c::compare(device->rtc,w11cMine,
-                            (const rtc::TraceInterface::HitRecord *)
-                            device->rtc->getTraceScratch((size_t)nb*bs*sizeof(rtc::TraceInterface::HitRecord)),
-                            dd.numRays);
-#endif
             if (nb && dd.deferResolve) {
               device->rayQueue->deferredResolve = true;
               device->rayQueue->deferredAccel = (const void *)dd.accel;

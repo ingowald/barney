@@ -108,7 +108,7 @@ also have a `BN_*` runtime env override.
 - 1D generic and user-geometry launches.
 - L1 prefetch in m13 and in cuBQL's two-level walk (the patch above).
 
-**w11c: gen-0 "ray-raster"** (new; `BARNEY_W11C`, runtime `BN_W11C`, `W11cRaster.h`, `W11cWorld.h`)
+**w11c: gen-0 "ray-raster"** (removed from main, 2026-12-19; together with the raster parts of w13a below) (new; `BARNEY_W11C`, runtime `BN_W11C`, `W11cRaster.h`, `W11cWorld.h`)
 - Triangles are binned to the screen, and each pixel's exact queue ray is tested against them. The closest hit is kept with a 64-bit
   atomicMin.
 - It is the same hit as traversal up to ties. `BN_W11C=2` runs both and compares them.
@@ -135,7 +135,7 @@ also have a `BN_*` runtime env override.
 - The child sort drops compare-swap (1,3). Slot 0 stays exact. Misordered entries cost only visits, because pops cull by distance.
 - Result: -2.4% / -2.6%.
 
-**w13a: shorter gen-0 raster chain** (new; `BARNEY_W13A_*`, runtime `BN_W13A_*`, `W11cIsect.h`)
+**w13a: shorter gen-0 raster chain** (removed with w11c) (new; `BARNEY_W13A_*`, runtime `BN_W13A_*`, `W11cIsect.h`)
 - The pair map is built in 256-pair windows, so less static shared memory is needed and more of L1 is left for the ray records
   (`WIN`).
 - `k_resolve` is gone: the gen-0 shade loads the 64-bit key and resolves it itself (`FUSE`; `BN_W13A_FUSE=2` cross-checks it

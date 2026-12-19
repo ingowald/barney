@@ -19,7 +19,6 @@
 #include "native/ModelSlot.h"
 #include "native/render/CameraRay.h"
 #if BARNEY_RTC_CUDA
-# include "rtcore/cuda/W11cWorld.h"
 #endif
 
 /* 1: fixed queue slots (launch slot * 1024 + warp * 32 + lane) instead
@@ -348,32 +347,6 @@ namespace BARNEY_NS {
           std::cout << ss.str();
         }
         
-#if BARNEY_RTC_CUDA && BARNEY_W11C
-        {
-          /* w11c: the camera wave for the gen-0 ray raster (traceRays.cu).
-             Pinhole perspective, fixed queue slots, one device, every
-             tile of the frame on it */
-          rtc::w11c::Frame &f = rtc::w11c::frame(device->rtc);
-          const vec2i nt = divRoundUp(fb->renderPixels,vec2i(tileSize));
-          f.valid = BARNEY_GEN_FIXED && BARNEY_GEN_WARP_SHAPE == 1
-            && devices->size() == 1
-            && cameraDD.type == Camera::PERSPECTIVE
-            && !(cameraDD.perspective.apertureRadius > 0.f)
-            && devFB->numActiveTilesThisGPU == nt.x*nt.y;
-          const auto &p = cameraDD.perspective;
-          for (int k=0;k<3;k++) {
-            f.lens[k]  = (&p.lens_00.x)[k];
-            f.dir00[k] = (&p.dir_00.x)[k];
-            f.du[k]    = (&p.dir_du.x)[k];
-            f.dv[k]    = (&p.dir_dv.x)[k];
-          }
-          for (int k=0;k<4;k++) f.region[k] = (&cameraDD.imageRegion.x)[k];
-          f.fbW = fb->renderPixels.x; f.fbH = fb->renderPixels.y;
-          f.tileDescs = (const int2 *)devFB->tileDescs;
-          f.tileLaunchOrder = devFB->tileLaunchOrder;
-          f.numTiles = devFB->numActiveTilesThisGPU;
-        }
-#endif
         __rtc_launch(//device
                      device->rtc,
                      //kernel

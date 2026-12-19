@@ -79,9 +79,6 @@ namespace BARNEY_NS { namespace rtc { namespace w4b {
     /*! chunks the last m3 launch published (0 = none): the next fused
         shade launch on this stream consumes them */
     uint32_t pending = 0;
-    /*! w11c: this frame's gen 0 ran the ray raster (no m3, no overlap):
-        the gen-1 queue comes out of the shade in forward order */
-    bool w11cGen0 = false;
   };
   inline State &state(const void *stream)
   {
@@ -140,14 +137,6 @@ namespace BARNEY_NS { namespace rtc { namespace w4b {
   inline uint32_t order(const void *stream, int gen)
   {
     State &s = state(stream);
-    /* w11c: gen 1 after a raster gen 0 walks its (forward) queue
-       reversed, as m3 walks a queue the shade did not reverse
-       (BN_W11C_G1ORD overrides: the w3b ord word) */
-    if (gen == 1 && s.w11cGen0) {
-      static int g1 = -2;
-      if (g1 == -2) { const char *e = getenv("BN_W11C_G1ORD"); g1 = e ? atoi(e) : 0; }
-      return (uint32_t)g1;
-    }
     if (gen < 0 || gen > 2 || !((cfg()[1] >> gen) & 1)) return 0;
     uint32_t o = 1;
     if (s.lastOverlapped && ((cfg()[5] >> gen) & 1))

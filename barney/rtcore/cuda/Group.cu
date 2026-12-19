@@ -15,7 +15,6 @@
 
 #define BARNEY_DEVICE_PROGRAM 1
 #include "rtcore/cuda/TraceInterface.h"
-#include "rtcore/cuda/W11cWorld.h"
 
 #include "cuBQL/bvh.h"
 #include "cuBQL/builder/cuda.h"
@@ -112,7 +111,6 @@ namespace BARNEY_NS {
       if (d_deviceRecord) {
         // p7a: forget this world's refill entry (the address can be reused)
         ::BARNEY_NS::rtc::tri::w9bWorlds().erase((const void *)d_deviceRecord);
-        ::BARNEY_NS::rtc::w11c::worlds().erase((const void *)d_deviceRecord);
         BARNEY_CUDA_CALL_NOTHROW(Free(d_deviceRecord));
       }
     }
@@ -372,29 +370,6 @@ namespace BARNEY_NS {
       device->sync();
       d_accel = d_deviceRecord;
       ::BARNEY_NS::rtc::tri::w9bWorlds()[(const void *)d_accel] = w9bKind;
-#if BARNEY_W11C
-      {
-        // w11c: one triangle instance, wide BVH, soup, identity transform
-        ::BARNEY_NS::rtc::w11c::World w;
-        if (numInstances == 1 && allWide) {
-          const affine3f &x = xfms[0];
-          const bool ident
-            =  x.l.vx.x == 1.f && x.l.vx.y == 0.f && x.l.vx.z == 0.f
-            && x.l.vy.x == 0.f && x.l.vy.y == 1.f && x.l.vy.z == 0.f
-            && x.l.vz.x == 0.f && x.l.vz.y == 0.f && x.l.vz.z == 1.f
-            && x.p.x == 0.f && x.p.y == 0.f && x.p.z == 0.f;
-          const TrianglesGeomGroup *tg
-            = dynamic_cast<const TrianglesGeomGroup *>(groups[0]);
-          if (ident && tg && tg->triV && tg->numPrims > 0) {
-            const GeomGroup::DeviceRecord r = ((GeomGroup*)groups[0])->getRecord();
-            w.triV = r.triV;
-            w.numPrims = (uint32_t)tg->numPrims;
-            w.oneGeom = r.w8OneGeom;
-          }
-        }
-        ::BARNEY_NS::rtc::w11c::worlds()[(const void *)d_accel] = w;
-      }
-#endif
     }
     
     
