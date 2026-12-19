@@ -186,7 +186,10 @@ namespace BARNEY_NS {
         if (t0 > t1) return;
 
         vec3f objectN = 0.f;
+        /* do NOT write this to the ray yet: the ray may already have
+           another hit, and this one can still get rejected */
         float hitT;
+        bool  hitFromInside = false;
         if (ray_tmin <= t0 && t0 <= ray_tmax) {
           // front side hit:
           hitT = t0;
@@ -201,13 +204,16 @@ namespace BARNEY_NS {
             objectN = (td * d - fp - hit_surf_u * s);          
           }
         } else if (ray_tmin <= t1 && t1 <= ray_tmax) {
+          // ray starts inside, and hits the back side
           hitT = t1;
+          hitFromInside = true;
           float hit_surf_u = (hitT * sd - sf) * 1.f/(s2);
-          if (t0 == cap_t1) {
+          if (t1 == cap_t1) {
+            // normals always point outwards
             objectN
-              = (cap_t0 == cap_t_v0)
-              ? -s
-              : s;
+              = (cap_t1 == cap_t_v1)
+              ? s
+              : -s;
           } else {
             objectN = (td * d - fp - hit_surf_u * s);          
           }
@@ -224,10 +230,11 @@ namespace BARNEY_NS {
         // rejected hits visible and occluding)
         if (OptixGlobals::hitOnInvisibleSide(globals, hitT, ti))
           return;
-        ray.tMax = hitT;
-        vec3f objectP = ray_org + ray.tMax * ray_dir;
-        float t_hit = ray.tMax;
-        objectP = objectP + 1e-4f * normalize(objectN);
+        const float t_hit = hitT;
+        vec3f objectP = ray_org + t_hit * ray_dir;
+        // shift away from the surface, to the side that the ray is on
+        objectP = objectP
+          + (hitFromInside ? -1e-4f : 1e-4f) * normalize(objectN);
 
         float lerp_t
           = dot(objectP-v0,v1-v0)
@@ -269,15 +276,19 @@ namespace BARNEY_NS {
             = ti.getLaunchIndex().x
             + ti.getLaunchDims().x
             * ti.getLaunchIndex().y;
-          globals.hitIDs[rayID].primID = primID;
-          globals.hitIDs[rayID].instID
-            = world.instIDToUserInstID
-            ? world.instIDToUserInstID[instID]
-            : instID;
-          globals.hitIDs[rayID].objID  = self.userID;
+          /* keep closest (ID-pass) hit only, and record its depth */
+          if (hitData.t < globals.hitIDs[rayID].depth) {
+            globals.hitIDs[rayID].primID = primID;
+            globals.hitIDs[rayID].instID
+              = world.instIDToUserInstID
+              ? world.instIDToUserInstID[instID]
+              : instID;
+            globals.hitIDs[rayID].objID  = self.userID;
+            globals.hitIDs[rayID].depth  = hitData.t;
+          }
         }
     
-        ti.reportIntersection(ray.tMax, 0);
+        ti.reportIntersection(t_hit, 0);
       }
 
       static inline __rtc_device

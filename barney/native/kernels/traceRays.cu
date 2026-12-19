@@ -23,7 +23,7 @@ namespace BARNEY_NS {
 // #define PROFILE 1
     
     void Context::makeTraceLP(OptixGlobals &dd,
-                              ModelSlot *model, Device *device,
+                              World *world, Device *device,
                               int generation, bool needHitIDs)
     {
       dd.rays      = device->rayQueue->traceAndShadeReadQueue.rays;
@@ -35,8 +35,8 @@ namespace BARNEY_NS {
       dd.raySplit  = device->rayQueue->traceAndShadeReadQueue.raySplitCap != 0;
       dd.states    = device->rayQueue->traceAndShadeReadQueue.states;
       dd.generation = generation;
-      dd.world     = model->world->getDD(device);//,rngSeed);
-      dd.accel     = model->getInstanceAccel(device);
+      dd.world     = world->getDD();
+      dd.accel     = world->getInstanceAccel();
       dd.cutPlane  = activeCutPlane;
       // split trace (cuda backend): traverse without shading, then
       // shade only the closest hit. Only valid when no any-hit can
@@ -54,7 +54,7 @@ namespace BARNEY_NS {
         dd.splitTrace
           = FromEnv::explicitlyDisabled("splitTrace")
           ? 0
-          : model->splitTraceMode(cutPlaneActive);
+          : world->splitTraceMode(cutPlaneActive);
         // tensor-core packet kernel (opaque triangles-only worlds) for
         // camera rays: generateRays writes a compact pixel block per
         // warp, so 32 consecutive queue entries are coherent. Later
@@ -67,23 +67,23 @@ namespace BARNEY_NS {
 #if BARNEY_RTC_CUDA
         // triangles-only kernel: the wide-BVH one (3) needs every
         // BLAS collapsed to 4-wide; otherwise the binary one (7)
-        if (dd.splitTrace == 3 && !model->allBlasWide(device))
+        if (dd.splitTrace == 3 && !world->allBlasWide())
           dd.splitTrace = 7;
         // filtering only for the cut plane (opaque materials): the
         // plane test runs inline in the fast kernels instead of the
         // generic filtering kernel m4 -- 9 = wide triangles-only,
         // 12 = user-geometry kernel
         if (dd.splitTrace == 4 && cutPlaneActive
-            && !model->needsCoverageFilter()) {
-          const int base = model->splitTraceMode(false);
-          if (base == 3 && model->allBlasWide(device)) dd.splitTrace = 9;
+            && !world->needsCoverageFilter()) {
+          const int base = world->splitTraceMode(false);
+          if (base == 3 && world->allBlasWide()) dd.splitTrace = 9;
           else if (base == 1) dd.splitTrace = 12;
         }
         // AMR volumes only (no other user geometry): the volume kernel
         // with the AMR program inlined (16) instead of the all-kinds
         // dispatcher call (m5: 254 regs, 2.2 KB stack)
-        if (dd.splitTrace == 5 && model->amrVolumesOnly()
-            && !cutPlaneActive && !model->needsCoverageFilter()
+        if (dd.splitTrace == 5 && world->amrVolumesOnly()
+            && !cutPlaneActive && !world->needsCoverageFilter()
             && !FromEnv::explicitlyDisabled("amrKernel"))
           dd.splitTrace = 16;
         // ... with triangles: trace them first in the lean wide kernel
@@ -91,13 +91,13 @@ namespace BARNEY_NS {
         // only, clipped to the recorded hit (18). In m16 the triangles
         // went through the generic two-level walk under its 32-register
         // cap (NASA sonic surface: 3.3 ms there vs ~1.4 ms in m3)
-        if (dd.splitTrace == 16 && model->triangleBlasWide(device)
+        if (dd.splitTrace == 16 && world->triangleBlasWide()
             && !FromEnv::explicitlyDisabled("amrTriFirst"))
           dd.splitTrace = 18;
         // stochastic coverage in a triangles-only world: lean 4-wide
         // traversal with the triangle filter per candidate (13)
-        if (dd.splitTrace == 4 && model->trianglesOnly()
-            && model->allBlasWide(device))
+        if (dd.splitTrace == 4 && world->trianglesOnly()
+            && world->allBlasWide())
           dd.splitTrace = 13;
 #endif
         // opaque, unfiltered, volume-free worlds: a shadow ray's first
@@ -109,7 +109,7 @@ namespace BARNEY_NS {
           = (dd.splitTrace == 1 || dd.splitTrace == 3
              || dd.splitTrace == 6 || dd.splitTrace == 7
              || dd.splitTrace == 9 || dd.splitTrace == 12
-             || (dd.splitTrace == 4 && !model->needsCoverageFilter()))
+             || (dd.splitTrace == 4 && !world->needsCoverageFilter()))
           && !FromEnv::explicitlyDisabled("shadowAnyHit");
         // w9d: the user-geometry resolve kernel m15 (164 registers,
         // uncapped) fits one 256-thread block per SM (8 warps, latency
@@ -134,9 +134,9 @@ namespace BARNEY_NS {
             maxTypes = e ? atoi(e) : BARNEY_W9D_R128_MAXTYPES;
           }
           // m15 runs only after m1/m12; the type count is cached per
-          // model slot (ModelSlot::numUserGeomTypes)
+          // world (World::numUserGeomTypes)
           const bool userSplit = dd.splitTrace == 1 || dd.splitTrace == 12;
-          const int nt = userSplit ? model->numUserGeomTypes() : 0;
+          const int nt = userSplit ? world->numUserGeomTypes() : 0;
           dd.resolveUserBlock
             = (userSplit && nt <= maxTypes)
             ? (nt <= BARNEY_W9D_R32_MAXTYPES ? 32 : 128) : 0;
@@ -149,8 +149,10 @@ namespace BARNEY_NS {
           dd.deferResolve
             = (m == 3 || m == 6 || m == 7 || m == 9 || m == 13)
             && !topo->isDataParallel()
-            && model->model->modelSlots.size() == 1
-            && model->leanResolveOnly()
+            && world->leanResolveOnly()
+            // whole-wave kernels run after the trace and need the
+            // resolved hits in the rays
+            && world->wholeWaveInstances.empty()
             && !FromEnv::explicitlyDisabled("fusedResolve");
         }
 #endif
@@ -158,7 +160,7 @@ namespace BARNEY_NS {
 
     }
 
-    const OptixGlobals &Context::prepareTraceLP(GlobalModel *model,
+    const OptixGlobals &Context::prepareTraceLP(World *world,
                                                 Device *device,
                                                 int generation,
                                                 bool needHitIDs)
@@ -167,7 +169,7 @@ namespace BARNEY_NS {
                     "launch params larger than the prepared buffer");
       RayQueue *rq = device->rayQueue;
       OptixGlobals dd;
-      makeTraceLP(dd,model->modelSlots[0].get(),device,generation,needHitIDs);
+      makeTraceLP(dd,world,device,generation,needHitIDs);
       memcpy(rq->preparedLP,(const void*)&dd,sizeof(dd));
       rq->preparedGen  = generation;
       rq->preparedRays = dd.rays;
@@ -201,7 +203,7 @@ namespace BARNEY_NS {
       return BARNEY_KONLY && BARNEY_RTC_CUDA && canFinalizeEarly();
     }
 
-    void Context::traceRaysLocally(GlobalModel *globalModel,
+    void Context::traceRaysLocally(const std::vector<World *> &worlds,
                                    uint32_t rngSeed,
                                    bool needHitIDs)
     {
@@ -209,117 +211,101 @@ namespace BARNEY_NS {
       // launch all in parallel ...
       // ------------------------------------------------------------------
       OptixGlobals dd;
-      int slotIdx = 0;
 
-#if PROFILE
-      typedef  std::chrono::time_point<std::chrono::high_resolution_clock> time_t;
-      
-      static time_t t_launch[2];
-      static time_t t_launched[2];
-      static time_t t_sync[2]; 
-      static time_t t_synched[2];
-      auto t0 = std::chrono::high_resolution_clock::now();
-#endif
-      
-      int which = 0;
-      which = -1;
-      for (auto model : globalModel->modelSlots) {
-        for (auto device : *model->devices) {
-          ++which; 
-          SetActiveGPU forDuration(device);
-          RayQueue *rq = device->rayQueue;
-          // launch params already on the device (kernel-only frame): the
-          // end-of-shade kernel / prepareTraceLP wrote them, numRays from
-          // the count on the device; host copy only for kernel selection
-          const bool prepared
-            =  rq->preparedGen == currentGeneration
-            && rq->preparedRays == rq->traceAndShadeReadQueue.rays;
-          rq->preparedGen = -1;
-          if (prepared) {
-            memcpy((void*)&dd,rq->preparedLP,sizeof(dd));
-            dd.numRays = rq->numActive;
-          } else
-            makeTraceLP(dd,model.get(),device,currentGeneration,needHitIDs);
-          device->rayQueue->deferredResolve = false;
+      for (auto device : devices) {
+        SetActiveGPU forDuration(device);
+        World *world = worlds[device->deviceIdx];
+        RayQueue *rq = device->rayQueue;
+        // launch params already on the device (kernel-only frame): the
+        // end-of-shade kernel / prepareTraceLP wrote them, numRays from
+        // the count on the device; host copy only for kernel selection
+        const bool prepared
+          =  rq->preparedGen == currentGeneration
+          && rq->preparedRays == rq->traceAndShadeReadQueue.rays;
+        rq->preparedGen = -1;
+        if (prepared) {
+          memcpy((void*)&dd,rq->preparedLP,sizeof(dd));
+          dd.numRays = rq->numActive;
+        } else
+          makeTraceLP(dd,world,device,currentGeneration,needHitIDs);
+        device->rayQueue->deferredResolve = false;
 
-          if (FromEnv::logQueues) {
-            std::stringstream ss;
-            ss << "#bn(" << device->globalRank() << "): ## ray queue kernel TRACE rays " << dd.rays << std::endl;
-            ss << "#bn(" << device->globalRank() << "): ## ray queue kernel TRACE hit ids " << dd.hitIDs << " need = " << int(needHitIDs) << std::endl;
-            std::cout << ss.str();
-          }
+        if (FromEnv::logQueues) {
+          std::stringstream ss;
+          ss << "#bn(" << myRank() << "): ## ray queue kernel TRACE rays " << dd.rays << std::endl;
+          ss << "#bn(" << myRank() << "): ## ray queue kernel TRACE hit ids " << dd.hitIDs << " need = " << int(needHitIDs) << std::endl;
+          std::cout << ss.str();
+        }
 
-          if (dd.numRays == 0 || dd.accel == 0) {
-            /* iw - it's perfectly valid for an app to 'render' a model
-               that's empty, so it's possible that dd.world is 0. Just
-               skip calling the trace kernel, which may not like getting
-               called with size 0 */
-          } else {
-            int bs = 256;
-            int nb = divRoundUp(dd.numRays,bs);
-
-#if PROFILE
-            t_launch[which] = std::chrono::high_resolution_clock::now();
-#endif
-
-            if (nb && prepared)
-              device->traceRays->launchPrepared(vec2i(bs,nb),&dd);
-            else if (nb)
-              device->traceRays->launch(/* bs,nb intentionally inverted:
-                                           always have 1024 in width: */
-                                        vec2i(bs,nb),
-                                        &dd);
-            if (nb && dd.deferResolve) {
-              device->rayQueue->deferredResolve = true;
-              device->rayQueue->deferredAccel = (const void *)dd.accel;
-              device->rayQueue->deferredHitIDs = dd.hitIDs;
+        if (dd.numRays == 0 || dd.accel == 0) {
+          /* iw - it's perfectly valid for an app to 'render' a model
+             that's empty, so it's possible that dd.world is 0. Just
+             skip calling the trace kernel, which may not like getting
+             called with size 0 */
+        } else {
+          int bs = 256;
+          int nb = divRoundUp(dd.numRays,bs);
+          if (nb && prepared)
+            device->traceRays->launchPrepared(vec2i(bs,nb),&dd);
+          else if (nb)
+            device->traceRays->launch(/* bs,nb intentionally inverted:
+                                         always have 1024 in width: */
+                                      vec2i(bs,nb),
+                                      &dd);
+          if (nb && dd.deferResolve) {
+            device->rayQueue->deferredResolve = true;
+            device->rayQueue->deferredAccel = (const void *)dd.accel;
+            device->rayQueue->deferredHitIDs = dd.hitIDs;
 #if BARNEY_W10_DEFER
-              device->rayQueue->w10TraceMode = dd.splitTrace;
-              device->rayQueue->w10NumInstances
-                = (int)model->instances.groups.size();
-#endif
-            }
-#if PROFILE
-            t_launched[which] = std::chrono::high_resolution_clock::now();
+            device->rayQueue->w10TraceMode = dd.splitTrace;
+            device->rayQueue->w10NumInstances
+              = (int)world->instances.groups.size();
 #endif
           }
         }
-        slotIdx++;
       }
 
       // ------------------------------------------------------------------
-      // ... and sync 'til all are done
+      // now also emit all whole-wave kernels. these have to run
+      // _after_ the trace launch above has completed, since they read
+      // and write the same rays (they clip against, and may shorten,
+      // ray.tMax). note the trace launch may not be on the same stream
+      // as __rtc_launch'ed compute kernels (eg, on optix it runs on
+      // the launch params' own stream), so we have to explicitly sync
+      // first - but only on devices that actually have any whole-wave
+      // kernels to run. also note this has to happen even if the
+      // world has no instance accel (dd.accel==0): a world may
+      // consist only of whole-wave-kernel objects.
       // ------------------------------------------------------------------
-      which = -1;
-      if (globalTraceImpl && !globalTraceImpl->needsSyncAfterLocalTrace())
-        return;
-      for (auto device : *devices) {
-        ++which;
-#if PROFILE
-        t_sync[which] = std::chrono::high_resolution_clock::now();
-#endif
+      for (auto device : devices) {
+        World *world = worlds[device->deviceIdx];
+        if (!world || world->wholeWaveInstances.empty()) continue;
+        
+        int numRays = device->rayQueue->numActive;
+        if (numRays == 0) continue;
+        
         SetActiveGPU forDuration(device);
         device->rtc->sync();
-#if PROFILE
-        t_synched[which] = std::chrono::high_resolution_clock::now();
-#endif
+        Ray *d_rays = device->rayQueue->traceAndShadeReadQueue.rays;
+        for (auto &wwi : world->wholeWaveInstances)
+          wwi.second->run(device,wwi.first,d_rays,numRays);
+      }
+      
+      // ------------------------------------------------------------------
+      // ... and sync 'til all are done
+      // ------------------------------------------------------------------
+      // (unless the global trace keeps the frame on the GPU)
+      if (globalTraceImpl && !globalTraceImpl->needsSyncAfterLocalTrace())
+        return;
+      for (auto device : devices) {
+        SetActiveGPU forDuration(device);
+        device->rtc->sync();
       }
       if (FromEnv::logQueues) {
         std::stringstream ss;
         ss << "#bn(" << myRank() << "): ## ray queue kernel TRACE DONE" << std::endl;
         std::cout << ss.str();
       }
-
-#if PROFILE
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_launch[0]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_launched[0]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_launch[1]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_launched[1]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_sync[0]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_synched[0]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_sync[1]-t0));
-      PRINT(std::chrono::duration_cast<std::chrono::nanoseconds>(t_synched[1]-t0));
-#endif
     }
 
   }

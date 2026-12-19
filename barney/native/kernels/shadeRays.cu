@@ -1,17 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+
 #include "native/render/Bounce.h"
 #include "rtcore/cuda/W11bTL.h"
 #include "native/Camera.h"
 #include "native/FromEnv.h"
-#include "native/GlobalModel.h"
 #include "native/fb/FrameBuffer.h"
 #include "native/fb/TiledFB.h"
 #include "native/render/ShadingInteraction.h"
 #include "native/render/RayQueue.h"
 #include "native/render/Renderer.h"
 #include "native/render/World.h"
-#include "native/ModelSlot.h"
 #include "native/render/ResolveLean.h"
 #include "native/render/CameraRay.h"
 #if BARNEY_RTC_CUDA
@@ -21,7 +20,7 @@
 #endif
 
 namespace BARNEY_NS {
-namespace native {
+  namespace native {
 
 /* register cap (CUDA): 174 regs left it at 11% occupancy, latency-bound.
    3 blocks of 128 (168 regs, 72 B spill): 10 warps/SM instead of 7; with the
@@ -39,7 +38,7 @@ namespace native {
 # define BARNEY_SHADE_BOUNDS
 #endif
 /* 1: worlds whose every hit is Lambertian (no volumes, all materials
-   AnariMatte; host check ModelSlot::allMatte) shade with bounce<true>:
+   AnariMatte; host check World::allMatte) shade with bounce<true>:
    no BSDF type switch, 115 instead of 168 registers. Not bit-identical
    to the generic kernel: ptxas contracts a few multiply-adds differently
    (bit-identical with -fmad=false), i.e. ulp-level noise. */
@@ -567,7 +566,7 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
   if constexpr (FUSED) {
     /* the resolve kernel (m8) was skipped: resolve the recorded hit
        here (the host checked that every hit takes the lean path, see
-       ModelSlot::leanResolveOnly); same values as m8 writes */
+       World::leanResolveOnly); same values as m8 writes */
 #if !BARNEY_SHADE_HOIST_HIT
     const uint2 *hp = (const uint2 *)(hitRecords + tid);
 #endif
@@ -668,8 +667,8 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
       shadowState,
       generation);
 #ifndef NDEBUG
-  if (ray.crosshair && !ray.dbg())
-    fragment = vec3f(1.f, 0.f, 0.f);
+      if (ray.crosshair && !ray.dbg())
+        fragment = vec3f(1.f, 0.f, 0.f);
 #endif
 #if BARNEY_RTC_CUDA && BARNEY_VEC_QUEUE && BARNEY_RAY_SPLIT >= 2
   if (split) {
@@ -896,9 +895,11 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
 #if BARNEY_SHADE_FB_RMW
   else if (fbRMW) {
     // same sums as the atomics below (each only when > 0)
+#if !DO_AUX_CHANNELS_ONLY_ON_FIRST_FRAME
     if (alpha > 0.f) accPre.w += alpha;
     if (auxTiles.depth && incomingZ < auxTiles.depth[tileID].f[tileOfs])
       auxTiles.depth[tileID].f[tileOfs] = incomingZ;
+#endif
     if (fragment.x > 0.f) accPre.x += fragment.x;
     if (fragment.y > 0.f) accPre.y += fragment.y;
     if (fragment.z > 0.f) accPre.z += fragment.z;
@@ -909,13 +910,16 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
   else {
     /* one 16-B vector reduction instead of up to four float atomics
        (same sums: only positive terms, zeros elsewhere) */
+#if !DO_AUX_CHANNELS_ONLY_ON_FIRST_FRAME
     if (generation == 0 && auxTiles.depth
         && incomingZ < auxTiles.depth[tileID].f[tileOfs])
       auxTiles.depth[tileID].f[tileOfs] = incomingZ;
+#endif
     const float ax = fragment.x > 0.f ? fragment.x : 0.f;
     const float ay = fragment.y > 0.f ? fragment.y : 0.f;
     const float az = fragment.z > 0.f ? fragment.z : 0.f;
-    const float aw = (generation == 0 && alpha > 0.f) ? alpha : 0.f;
+    const float aw = (!DO_AUX_CHANNELS_ONLY_ON_FIRST_FRAME
+                      && generation == 0 && alpha > 0.f) ? alpha : 0.f;
     if (ax > 0.f || ay > 0.f || az > 0.f || aw > 0.f)
       asm volatile("red.global.add.v4.f32 [%0], {%1,%2,%3,%4};"
                    :: "l"(&out), "f"(ax), "f"(ay), "f"(az), "f"(aw)
@@ -923,12 +927,14 @@ BARNEY_SHADE_INLINE __rtc_device void shadeRaysBody(const rtc::ComputeInterface 
   }
 #else
   else {
+#if !DO_AUX_CHANNELS_ONLY_ON_FIRST_FRAME
     if (generation == 0) {
       if (alpha > 0.f)
         rt.atomicAdd(&out.w, alpha);
       if (auxTiles.depth && incomingZ < auxTiles.depth[tileID].f[tileOfs])
         auxTiles.depth[tileID].f[tileOfs] = incomingZ;
     }
+#endif
 #if BARNEY_RTC_CUDA && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     static_assert(sizeof(AccumTile) % 16 == 0 && sizeof(vec4f) == 16,
                   "accum entries must be 16-byte aligned for the vector atomic");
@@ -1094,8 +1100,8 @@ static bool w10Wanted(RayQueue *rq, int numRays)
 }
 #endif
 
-void Context::shadeRaysLocally(Renderer *renderer,
-    GlobalModel *model,
+void Context::shadeRaysLocally(const std::vector<Renderer *> &renderers,
+    const std::vector<World *> &worlds,
     Camera *camera,
     FrameBuffer *fb,
     int generation,
@@ -1118,14 +1124,16 @@ void Context::shadeRaysLocally(Renderer *renderer,
 #endif
   // w11b SPEC: part 2 = the shade was already launched (speculatively)
   if (w11bPart != 2)
-  for (auto slotModel : model->modelSlots) {
-    World *world = slotModel->world.get();
+  for (int did = 0; did < (int)devices.size(); did++) {
+    World *world = worlds[did];
+    Renderer *renderer = renderers[did];
+    Device *device = devices[did];
 #if BARNEY_SHADE_LAMBERT
     // data-parallel: hits may come from other ranks' (non-matte) data
-    const bool lambert = !topo->isDataParallel() && slotModel->allMatte()
+    const bool lambert = !topo->isDataParallel() && world->allMatte()
       && !FromEnv::explicitlyDisabled("shadeLambert");
 #endif
-    for (auto device : *world->devices) {
+    {
       SetActiveGPU forDuration(device);
       RayQueue *rayQueue = device->rayQueue;
       if (!konly || !rayQueue->counterIsZero)
@@ -1155,8 +1163,8 @@ void Context::shadeRaysLocally(Renderer *renderer,
       }
 #endif
       TiledFB *devFB = fb->getFor(device);
-      const World::DD devWorld = world->getDD(device);
-      const Renderer::DD devRenderer = renderer->getDD(device);
+      const World::DD devWorld = world->getDD();
+      const Renderer::DD devRenderer = renderer->getDD();
       if (FromEnv::logQueues)
         std::cout << "#bn" << myRank() << ": ## ray queue kernel SHADE "
                   << std::endl
@@ -1320,7 +1328,8 @@ void Context::shadeRaysLocally(Renderer *renderer,
   // w11b SPEC: part 1 = speculative shade launch only
   if (w11bPart == 1) return;
   if (konly) {
-    for (auto device : *devices) {
+    for (int did = 0; did < (int)devices.size(); did++) {
+      Device *device = devices[did];
       RayQueue *rq = device->rayQueue;
       rq->deferredResolve = false;
       int *d_count = rq->_d_nextWritePos;
@@ -1335,7 +1344,7 @@ void Context::shadeRaysLocally(Renderer *renderer,
 #if BARNEY_W10_DEFER
       if (w10Gen1) { rq->w10ApplyReadOfs(); rq->w10Phase = 0; }
 #endif
-      prepareTraceLP(model,device,generation+1,false);
+      prepareTraceLP(worlds[did],device,generation+1,false);
       TraceLPBlob blob;
       memcpy(&blob,rq->preparedLP,sizeof(rq->preparedLP));
       static_assert(sizeof(blob) == sizeof(rq->preparedLP),"lp blob");
@@ -1356,7 +1365,7 @@ void Context::shadeRaysLocally(Renderer *renderer,
 #ifndef BARNEY_KONLY_POLL
 # define BARNEY_KONLY_POLL 1
 #endif
-    for (auto device : *devices) {
+    for (auto device : devices) {
       SetActiveGPU forDuration(device);
       RayQueue *rq = device->rayQueue;
 #if BARNEY_KONLY_POLL
@@ -1389,13 +1398,13 @@ void Context::shadeRaysLocally(Renderer *renderer,
   }
   // count readback: issue on every device, then one wait per device
   // (the stream-ordered copy follows the shade kernel, no extra sync)
-  for (auto device : *devices) {
+  for (auto device : devices) {
     device->rayQueue->deferredResolve = false;
     device->rayQueue->swapAfterShade();
     device->rayQueue->issueReadNumActive();
   }
   if (beforeCountWait) beforeCountWait();
-  for (auto device : *devices)
+  for (auto device : devices)
     device->rayQueue->finishReadNumActive();
 }
 } // namespace native

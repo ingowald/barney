@@ -15,13 +15,11 @@ namespace BARNEY_NS {
     struct LocalFB : public FrameBuffer {
       typedef std::shared_ptr<LocalFB> SP;
 
-      LocalFB(Context *context,
-              const DevGroup::SP &devices);
-      virtual ~LocalFB();
+      LocalFB(Context *context);
+      ~LocalFB() override;
     
       /*! pretty-printer for printf-debugging */
-      std::string toString() const override
-      { return "LocalFB{}"; }
+      std::string toString() const override;
 
       /*! resize frame buffer to given number of pixels and the
         indicated types of channels; color will only ever get queries
@@ -31,7 +29,8 @@ namespace BARNEY_NS {
         not set do not have to be stored or even computed */
       void resize(BNDataType colorFormat,
                   vec2i size,
-                  uint32_t channels) override;
+                  uint32_t channels,
+                  bool isAltFrame) override;
 
       /*! gather color (and optionally, if not null) linear normal, from
         all GPUs (and ranks). lienarColor and lienarNormal are
@@ -52,7 +51,7 @@ namespace BARNEY_NS {
       void writeMotionChannel(void *stagingArea) override;
       bool gatherIsStreamOrdered() const override
       {
-        return devices->size() == 1
+        return context->devices.size() == 1
           && context->deviceWeNeedToCopyToForFBMap == nullptr;
       }
 

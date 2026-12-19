@@ -41,7 +41,7 @@ namespace BARNEY_NS {
         const float ra = self.radii[pidx.x];
         const float rb = self.radii[pidx.y];
         box3f aBox(pa-ra,pa+ra);
-        box3f bBox(pb-ra,pb+rb);
+        box3f bBox(pb-rb,pb+rb);
     
         bounds.lower = min(aBox.lower,bBox.lower);
         bounds.upper = max(aBox.upper,bBox.upper);
@@ -156,12 +156,16 @@ namespace BARNEY_NS {
                   = ti.getLaunchIndex().x
                   + ti.getLaunchDims().x
                   * ti.getLaunchIndex().y;
-                globals.hitIDs[rayID].primID = primID;
-                globals.hitIDs[rayID].instID
-                  = world.instIDToUserInstID
-                  ? world.instIDToUserInstID[instID]
-                  : instID;
-                globals.hitIDs[rayID].objID  = self.userID;
+                /* keep closest (ID-pass) hit only, and record its depth */
+                if (hitData.t < globals.hitIDs[rayID].depth) {
+                  globals.hitIDs[rayID].primID = primID;
+                  globals.hitIDs[rayID].instID
+                    = world.instIDToUserInstID
+                    ? world.instIDToUserInstID[instID]
+                    : instID;
+                  globals.hitIDs[rayID].objID  = self.userID;
+                  globals.hitIDs[rayID].depth  = hitData.t;
+                }
               }
           
               // .... and let optix know we did have a hit.
@@ -200,12 +204,16 @@ namespace BARNEY_NS {
                   = ti.getLaunchIndex().x
                   + ti.getLaunchDims().x
                   * ti.getLaunchIndex().y;
-                globals.hitIDs[rayID].primID = primID;
-                globals.hitIDs[rayID].instID
-                  = world.instIDToUserInstID
-                  ? world.instIDToUserInstID[instID]
-                  : instID;
-                globals.hitIDs[rayID].objID  = self.userID;
+                /* keep closest (ID-pass) hit only, and record its depth */
+                if (hitData.t < globals.hitIDs[rayID].depth) {
+                  globals.hitIDs[rayID].primID = primID;
+                  globals.hitIDs[rayID].instID
+                    = world.instIDToUserInstID
+                    ? world.instIDToUserInstID[instID]
+                    : instID;
+                  globals.hitIDs[rayID].objID  = self.userID;
+                  globals.hitIDs[rayID].depth  = hitData.t;
+                }
               }
           
               // .... and let optix know we did have a hit.
@@ -260,12 +268,16 @@ namespace BARNEY_NS {
               = ti.getLaunchIndex().x
               + ti.getLaunchDims().x
               * ti.getLaunchIndex().y;
-            globals.hitIDs[rayID].primID = primID;
-            globals.hitIDs[rayID].instID
-              = world.instIDToUserInstID
-              ? world.instIDToUserInstID[instID]
-              : instID;
-            globals.hitIDs[rayID].objID  = self.userID;
+            /* keep closest (ID-pass) hit only, and record its depth */
+            if (hitData.t < globals.hitIDs[rayID].depth) {
+              globals.hitIDs[rayID].primID = primID;
+              globals.hitIDs[rayID].instID
+                = world.instIDToUserInstID
+                ? world.instIDToUserInstID[instID]
+                : instID;
+              globals.hitIDs[rayID].objID  = self.userID;
+              globals.hitIDs[rayID].depth  = hitData.t;
+            }
           }
         
           // .... and let optix know we did have a hit.

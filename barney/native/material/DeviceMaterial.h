@@ -9,8 +9,6 @@
 #include "native/render/HitAttributes.h"
 #include "native/material/AnariMatte.h"
 #include "native/material/AnariPBR.h"
-#include "native/material/NVisii.h"
-#include "native/material/Glass.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -20,8 +18,6 @@ namespace BARNEY_NS {
         INVALID=0,
         TYPE_AnariMatte,
         TYPE_AnariPBR,
-        TYPE_NVisii,
-        TYPE_Glass
       } Type;
 
 /* the trace kernels' TU defines BARNEY_MATERIAL_INLINE as __forceinline__
@@ -31,6 +27,9 @@ namespace BARNEY_NS {
 # define BARNEY_MATERIAL_INLINE inline
 #endif
 #if RTC_DEVICE_CODE
+      inline __rtc_device
+      bool usesTangentFrame() const;
+
       inline __rtc_device
       PackedBSDF createBSDF(const HitAttributes &hitData,
                             const Sampler::DD *samplers,
@@ -59,12 +58,19 @@ namespace BARNEY_NS {
       union {
         AnariPBR::DD   anariPBR;
         AnariMatte::DD anariMatte;
-        NVisii::DD     nvisii;
-        Glass::DD      glass;
       };
     };
 
 #if RTC_DEVICE_CODE
+    inline __rtc_device
+    bool DeviceMaterial::usesTangentFrame() const
+    {
+      return type == TYPE_AnariPBR
+        && (anariPBR.normal.type == PossiblyMappedParameter::SAMPLER
+            || anariPBR.clearcoatNormal.type
+                 == PossiblyMappedParameter::SAMPLER);
+    }
+
     BARNEY_MATERIAL_INLINE __rtc_device
     PackedBSDF DeviceMaterial::createBSDF(const HitAttributes &hitData,
                                           const Sampler::DD *samplers,
@@ -74,10 +80,6 @@ namespace BARNEY_NS {
         return anariMatte.createBSDF(hitData,samplers,dbg);
       if (type == TYPE_AnariPBR)
         return anariPBR.createBSDF(hitData,samplers,dbg);
-      if (type == TYPE_NVisii)
-        return nvisii.createBSDF(hitData,samplers,dbg);
-      if (type == TYPE_Glass)
-        return glass.createBSDF(hitData,samplers,dbg);
 #ifndef NDEBUG
       printf("#bn: DeviceMaterial::createBSDF encountered an invalid "
              "device material type (%i); most likely this is the app"
@@ -95,10 +97,6 @@ namespace BARNEY_NS {
         return anariMatte.getOpacity(hitData,samplers,dbg);
       if (type == TYPE_AnariPBR)
         return anariPBR.getOpacity(hitData,samplers,dbg);
-      if (type == TYPE_NVisii)
-        return nvisii.getOpacity(hitData,samplers,dbg);
-      if (type == TYPE_Glass)
-        return glass.getOpacity(hitData,samplers,dbg);
       return 1.f;
     }
 

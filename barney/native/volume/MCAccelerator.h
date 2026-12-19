@@ -37,19 +37,21 @@ namespace BARNEY_NS {
         MajorantsGrid::DD     mcGrid;
       };
 
-      struct PLD {
+      // struct PLD {
+      struct {
         rtc::Geom  *geom  = 0;
         rtc::Group *group = 0;
-      };
-      PLD *getPLD(Device *device) 
-      { return &perLogical[device->contextRank()]; } 
-      std::vector<PLD> perLogical;
+      } rtc;
+      // };
+      // PLD *getPLD(Device *device) 
+      // { return &perLogical[device->contextRank()]; } 
+      // std::vector<PLD> perLogical;
 
-      DD getDD(Device *device)
+      DD getDD()
       {
         DD dd;
-        dd.volume = volume->getDD(device,sfSampler);
-        dd.mcGrid = majorantsGrid->getDD(device);
+        dd.volume = volume->getDD(sfSampler);
+        dd.mcGrid = majorantsGrid->getDD();
         return dd;
       }
 
@@ -104,20 +106,22 @@ namespace BARNEY_NS {
         MCGrid::DD mcGrid;
       };
     
-      struct PLD {
+      // struct PLD {
+      struct {
         rtc::Geom  *geom  = 0;
         rtc::Group *group = 0;
-      };
-      PLD *getPLD(Device *device) 
-      { return &perLogical[device->contextRank()]; } 
-      std::vector<PLD> perLogical;
+      } rtc;
+      // };
+      // PLD *getPLD(Device *device) 
+      // { return &perLogical[device->contextRank()]; } 
+      // std::vector<PLD> perLogical;
     
-      DD getDD(Device *device)
+      DD getDD()
       {
         DD dd;
-        dd.isoSurface = isoSurface->getDD(device,sfSampler);
+        dd.isoSurface = isoSurface->getDD(sfSampler);
         // dd.sf     = sfSampler->getDD(device);
-        dd.mcGrid = mcGrid->getDD(device);
+        dd.mcGrid = mcGrid->getDD();
         return dd;
       }
     
@@ -157,6 +161,10 @@ namespace BARNEY_NS {
         return;
       if (!volume->sf->mcGrid || !volume->sf->mcGrid->built())
         return;
+      if (majorantsGrid->mcGrid != volume->sf->mcGrid)
+        // field re-committed since the last build: the next group build
+        // creates new majorants
+        return;
       majorantsGrid->computeMajorants(volume);
       refreshDeviceData();
     }
@@ -164,34 +172,38 @@ namespace BARNEY_NS {
     template<typename SFSampler>
     void MCVolumeAccel<SFSampler>::refreshDeviceData()
     {
-      for (auto device : *devices) {
-        SetActiveGPU forDuration(device);
-        PLD *pld = getPLD(device);
-        if (!pld->geom)
-          continue;
-        DD dd = getDD(device);
-        pld->geom->setDD(&dd);
-      }
-      for (auto device : *devices)
-        device->sbtDirty = true;
+      // for (auto device : *devices) {
+      SetActiveGPU forDuration(this->device);
+      // PLD *pld = getPLD(device);
+      // if (!pld->geom)
+      auto pld = &this->rtc;
+      if (!pld->geom)
+        return;
+      DD dd = getDD();
+      pld->geom->setDD(&dd);
+      // }
+      // for (auto device : *devices)
+      device->sbtDirty = true;
     }
 
     template<typename SFSampler>
     void MCVolumeAccel<SFSampler>::build(bool full_rebuild) 
     {
-      if (!majorantsGrid) {
-        auto mcGrid = volume->sf->getMCs();
+      auto mcGrid = volume->sf->getMCs();
+      if (!majorantsGrid || majorantsGrid->mcGrid != mcGrid)
+        // first build, or the field was re-committed and has new macro
+        // cells: majorants must refer to those, not the cached ones
         majorantsGrid = std::make_shared<MajorantsGrid>(mcGrid);
-      }
       majorantsGrid->computeMajorants(volume);
       sfSampler->build();
     
-      for (auto device : *devices) {
+      // for (auto device : *devices) {
         SetActiveGPU forDuration(device);
       
         // build our own internal per-device data: one geom, and one
         // group that contains it.
-        PLD *pld = getPLD(device);
+        auto pld = &this->rtc;
+        // PLD *pld = getPLD(device);
         if (!pld->geom) {
           rtc::GeomType *gt
             = device->geomTypes.get(creatorFct);
@@ -201,7 +213,7 @@ namespace BARNEY_NS {
           pld->geom->setPrimCount(1);
         }
         rtc::Geom *geom = pld->geom;
-        DD dd = getDD(device);
+        DD dd = getDD();
         geom->setDD(&dd);
       
         if (!pld->group) {
@@ -212,10 +224,12 @@ namespace BARNEY_NS {
       
         // now let the actual volume we're building know about the
         // group we just created
-        Volume::PLD *volumePLD = volume->getPLD(device);
-        if (volumePLD->generatedGroups.empty()) 
-          volumePLD->generatedGroups = { pld->group };
-      }
+        // Volume::PLD *volumePLD = volume->getPLD(device);
+        // if (volumePLD->generatedGroups.empty()) 
+        //   volumePLD->generatedGroups = { pld->group };
+        if (volume->generatedGroups.empty()) 
+          volume->generatedGroups = { pld->group };
+      // }
     }
 
 
@@ -223,15 +237,18 @@ namespace BARNEY_NS {
     template<typename SFSampler>
     void MCIsoSurfaceAccel<SFSampler>::build() 
     {
+      auto device = this->device;
+      
       mcGrid = isoSurface->sf->getMCs();
       sfSampler->build();
     
-      for (auto device : *devices) {
-        SetActiveGPU forDuration(device);
+      // for (auto device : *devices) {
+      SetActiveGPU forDuration(device);
       
         // build our own internal per-device data: one geom, and one
         // group that contains it.
-        PLD *pld = getPLD(device);
+        // PLD *pld = getPLD(device);
+        auto pld = &this->rtc;
         if (!pld->geom) {
           rtc::GeomType *gt
             = device->geomTypes.get(creatorFct);
@@ -241,11 +258,11 @@ namespace BARNEY_NS {
           pld->geom->setPrimCount(1);
         }
         rtc::Geom *geom = pld->geom;
-        DD dd = getDD(device);
+        DD dd = getDD();
         geom->setDD(&dd);
       
-        IsoSurface::PLD *isoSurfacePLD = isoSurface->getPLD(device);
-        isoSurfacePLD->userGeoms = { geom };
+        // IsoSurface::PLD *isoSurfacePLD = isoSurface->getPLD(device);
+        // isoSurfacePLD->userGeoms = { geom };
         // if (!pld->group) {
         //   // now put that into a instantiable group, and build it.
         //   pld->group = device->rtc->createUserGeomsGroup({geom});
@@ -257,7 +274,15 @@ namespace BARNEY_NS {
         // IsoSurface::PLD *isoSurfacePLD = isoSurface->getPLD(device);
         // if (isoSurfacePLD->generatedGroups.empty()) 
         //   isoSurfacePLD->generatedGroups = { pld->group };
-      }
+
+        isoSurface->rtc.userGeoms = { geom };
+        if (!pld->group) {
+          // now put that into a instantiable group, and build it.
+          pld->group = device->rtc->createUserGeomsGroup({geom});
+        }
+        pld->group->buildAccel();
+        if (isoSurface->rtc.generatedGroups.empty()) 
+          isoSurface->rtc.generatedGroups = { pld->group };
     }
   
   
@@ -271,15 +296,16 @@ namespace BARNEY_NS {
         sfSampler(sfSampler),
         creatorFct(creatorFct)
     {
-      perLogical.resize(devices->numLogical);
+      // perLogical.resize(devices->numLogical);
     }
 
     template<typename SFSampler>
     MCVolumeAccel<SFSampler>::~MCVolumeAccel()
     {
-      for (auto device : *devices) {
+      // for (auto device : *devices) {
         SetActiveGPU forDuration(device);
-        PLD *pld = getPLD(device);
+        auto pld = &this->rtc;
+        // PLD *pld = getPLD(device);
         if (pld->group) {
           device->rtc->freeGroup(pld->group);
           pld->group = 0;
@@ -288,7 +314,7 @@ namespace BARNEY_NS {
           device->rtc->freeGeom(pld->geom);
           pld->geom = 0;
         }
-      }
+      // }
     }
 
     template<typename SFSampler>
@@ -300,15 +326,17 @@ namespace BARNEY_NS {
         sfSampler(sfSampler),
         creatorFct(creatorFct)
     {
-      perLogical.resize(devices->numLogical);
+      // perLogical.resize(devices->numLogical);
     }
 
     template<typename SFSampler>
     MCIsoSurfaceAccel<SFSampler>::~MCIsoSurfaceAccel()
     {
-      for (auto device : *devices) {
-        SetActiveGPU forDuration(device);
-        PLD *pld = getPLD(device);
+      auto device = this->device;
+      // for (auto device : *devices) {
+      SetActiveGPU forDuration(device);
+        // PLD *pld = getPLD(device);
+        auto pld = &this->rtc;
         if (pld->group) {
           device->rtc->freeGroup(pld->group);
           pld->group = 0;
@@ -316,7 +344,7 @@ namespace BARNEY_NS {
         // iw - do NOT free the geom we created - geometries free their
         // own geoms when they die, if we free here we'll get a double
         // free.
-      }
+      // }
     }
   
     // ------------------------------------------------------------------
@@ -332,7 +360,7 @@ namespace BARNEY_NS {
                                               const int32_t primID)
     {
       const DD &self = *(DD*)geomData;
-      bounds = self.volume.sfCommon.worldBounds;
+      bounds = self.volume.sfCommon.clipBounds;
     }
   
     template<typename SFSampler>
@@ -343,7 +371,7 @@ namespace BARNEY_NS {
                                                   const int32_t primID)
     {
       const DD &self = *(DD*)geomData;
-      bounds = self.isoSurface.sfCommon.worldBounds;
+      bounds = self.isoSurface.sfCommon.clipBounds;
     }
   
     template<typename SFSampler>
@@ -363,7 +391,8 @@ namespace BARNEY_NS {
 #endif
     
       box3f bounds = self.isoSurface.sfCommon.worldBounds;
-      range1f tRange = { ti.getRayTmin(), ti.getRayTmax() };
+      const box3f clipBounds = self.isoSurface.sfCommon.clipBounds;
+      range1f clipRange = { ti.getRayTmin(), ti.getRayTmax() };
     
       // ray in object space
       vec3f obj_org = ti.getObjectRayOrigin();
@@ -385,7 +414,7 @@ namespace BARNEY_NS {
       objRay.org = obj_org;
       objRay.dir = obj_dir;
 
-      if (!boxTest(objRay,tRange,bounds))
+      if (!boxTest(objRay,clipRange,clipBounds))
         return;
 
       // ------------------------------------------------------------------
@@ -405,10 +434,15 @@ namespace BARNEY_NS {
                                   ti.getPrimitiveIndex()));
     
       float tHit = ray.tMax;
-      dda3(dda_org,dda_dir,tRange.upper,
+      dda3(dda_org,dda_dir,clipRange.upper,
            vec3ui(self.mcGrid.dims),
            [&](const vec3i &cellIdx, float t0, float t1) -> bool
            {
+             // macro cells can reach outside the clip bounds
+             t0 = max(t0,clipRange.lower);
+             t1 = min(t1,clipRange.upper);
+             if (t0 >= t1) return true;
+             
              float _t0 = t0;
              float _t1 = t1;
              range1f tRange = range1f {t0,min(t1,ray.tMax)};
@@ -617,8 +651,8 @@ namespace BARNEY_NS {
       const bool dbg = ray.dbg();
 #endif
     
-      box3f bounds = self.volume.sfCommon.worldBounds;
-      range1f tRange = { ti.getRayTmin(), ti.getRayTmax() };
+      const box3f clipBounds = self.volume.sfCommon.clipBounds;
+      range1f clipRange = { ti.getRayTmin(), ti.getRayTmax() };
     
       // ray in object space
       vec3f obj_org = ti.getObjectRayOrigin();
@@ -725,7 +759,7 @@ namespace BARNEY_NS {
       objRay.org = obj_org;
       objRay.dir = obj_dir;
 
-      if (!boxTest(objRay,tRange,bounds))
+      if (!boxTest(objRay,clipRange,clipBounds))
         return;
     
       // ------------------------------------------------------------------
@@ -757,7 +791,7 @@ namespace BARNEY_NS {
         // only reported here (with its scalar), shading is in the resolve
         float lastF = 0.f;
         const float tHit = dda3Woodcock
-          (dda_org,dda_dir,tRange.upper,
+          (dda_org,dda_dir,clipRange.upper,
            self.mcGrid.activeLo,self.mcGrid.activeHi+vec3i(1),rayClip,
            [&](const vec3i &cellIdx) -> float {
              BN_AMR_STAT(1,1);
@@ -768,6 +802,8 @@ namespace BARNEY_NS {
              return - fastLog(1.f-r)/majorant;
            },
            [&](float t, float majorant) -> bool {
+             // macro cells can reach outside the clip bounds (roi)
+             if (t < clipRange.lower) return false;
              // = sampleAndMap, keeping the scalar
              lastF = self.volume.sampleScalar(obj_org+t*obj_dir,dbg);
              const vec4f sample = isnan(lastF) ? vec4f(0.f) : self.volume.xf.map(lastF,dbg);
@@ -785,7 +821,7 @@ namespace BARNEY_NS {
         return;
       }
 #endif
-      dda3Range(dda_org,dda_dir,tRange.upper,
+      dda3Range(dda_org,dda_dir,clipRange.upper,
            self.mcGrid.activeLo,self.mcGrid.activeHi+vec3i(1),
            [&](const vec3i &cellIdx, float t0, float t1) -> bool
            {
@@ -793,6 +829,10 @@ namespace BARNEY_NS {
              BN_AMR_STAT(1,1);
              if (majorant == 0.f) return true;
              BN_AMR_STAT(2,1);
+             // macro cells can reach outside the clip bounds
+             t0 = max(t0,clipRange.lower);
+             t1 = min(t1,clipRange.upper);
+             if (t0 >= t1) return true;
                 
              vec4f   sample = 0.f;
              range1f tRange = {t0,min(t1,rayClip)};

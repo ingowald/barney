@@ -81,8 +81,6 @@ set(HOST_SOURCES
   geometry/Geometry.cpp
   geometry/Triangles.h
   geometry/Triangles.cpp
-  geometry/TangentFrames.h
-  geometry/TangentFrames.cu
   geometry/Cylinders.h
   geometry/Cylinders.cpp
   geometry/Capsules.h
@@ -96,8 +94,8 @@ set(HOST_SOURCES
   # volume data 
   volume/Volume.h
   volume/Volume.cpp
-  volume/ScalarField.h
-  volume/ScalarField.cpp
+  volume/SpatialField.h
+  volume/SpatialField.cpp
   volume/MCAccelerator.h
   volume/TransferFunction.h
   volume/TransferFunction.cpp
@@ -132,6 +130,8 @@ set(HOST_SOURCES
   light/DirLight.cu
   light/PointLight.h
   light/PointLight.cu
+  light/SpotLight.h
+  light/SpotLight.cu
   light/QuadLight.h
   light/QuadLight.cu
   light/EnvMap.h
@@ -144,10 +144,6 @@ set(HOST_SOURCES
   material/AnariPBR.cpp
   material/AnariMatte.h
   material/AnariMatte.cpp
-  material/NVisii.h
-  material/NVisii.cpp
-  material/Glass.h
-  material/Glass.cpp
 
   # different traceRays() implementations
   globalTrace/RQSBase.h
@@ -245,13 +241,27 @@ if (BARNEY_BUILD_BSDF_TESTS)
   set_tests_properties(bsdf_quality_${backend} PROPERTIES TIMEOUT 180)
 endif()
 
+if (BARNEY_BUILD_VOLUME_LIGHTING_TESTS)
+  set(VOLUME_LIGHTING_SOURCE ${PROJECT_SOURCE_DIR}/tests/volume_lighting.cu)
+  rtc_configure_source(${VOLUME_LIGHTING_SOURCE})
+  add_executable(volume_lighting_${backend} ${VOLUME_LIGHTING_SOURCE})
+  target_link_libraries(volume_lighting_${backend} PRIVATE barney_${backend}_static)
+  rtc_library_properties(volume_lighting_${backend})
+  add_test(NAME volume_lighting_${backend} COMMAND volume_lighting_${backend})
+  set_tests_properties(volume_lighting_${backend} PROPERTIES TIMEOUT 180)
+endif()
+
 if (BARNEY_BUILD_TANGENT_TESTS)
+  set(TANGENT_HIT_SOURCE ${PROJECT_SOURCE_DIR}/tests/tangent_hits.cu)
+  rtc_configure_source(${TANGENT_HIT_SOURCE})
   add_executable(tangent_generation_${backend}
-    ${PROJECT_SOURCE_DIR}/tests/tangent_generation.cpp)
+    ${PROJECT_SOURCE_DIR}/tests/tangent_generation.cpp
+    ${TANGENT_HIT_SOURCE})
   target_link_libraries(tangent_generation_${backend} PRIVATE barney_${backend}_static)
   rtc_library_properties(tangent_generation_${backend})
   add_executable(anari_tangent_generation_${backend}
-    ${PROJECT_SOURCE_DIR}/tests/anari_tangent_generation.cpp)
+    ${PROJECT_SOURCE_DIR}/tests/anari_tangent_generation.cpp
+    ${TANGENT_HIT_SOURCE})
   target_link_libraries(anari_tangent_generation_${backend} PRIVATE
     anari_library_barney_${backend}_static)
   rtc_library_properties(anari_tangent_generation_${backend})

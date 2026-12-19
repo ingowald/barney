@@ -19,9 +19,9 @@ namespace BARNEY_NS {
         forward the rays need more tracing (true) or whether they're
         done (false) */
       bool forwardRays(bool needHitIDs) override;
-      /*! one slot: forwardRays touches no device data */
+      /*! one device: forwardRays touches no device data */
       bool needsSyncAfterLocalTrace() const override
-      { return context->perLDG.size() > 1; }
+      { return context->devices.size() > 1; }
     };
 
   }

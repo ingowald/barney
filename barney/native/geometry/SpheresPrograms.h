@@ -137,27 +137,30 @@ namespace BARNEY_NS {
       void intersect(rtc::TraceInterface &ti)
       {
         float hit_t;
-        if (!spheresIntersectGeometry(ti,hit_t)) return;
+        vec3f objectP;
+        if (!spheresIntersectGeometry(ti,hit_t,objectP)) return;
         // Cut-plane: reject hits on the invisible side
         if (OptixGlobals::hitOnInvisibleSide(OptixGlobals::get(ti), hit_t, ti))
           return;
-        shadeHit(ti,hit_t);
+        shadeHit(ti,hit_t,objectP);
       }
 
       /*! split trace: geometry is intersected by the traverse-only kernel
           (SpheresSplitIntersect); this shades the recorded closest hit
-          once. ray.P still holds that hit's object-space position. */
+          once, at the object-space point of its distance (shadeHit moves
+          it onto the sphere surface). */
       static constexpr int splitTraceKind = SPLIT_KIND_SPHERES;
       static inline __rtc_device
       void resolve(rtc::TraceInterface &ti)
       {
-        shadeHit(ti,ti.getRayTmax());
+        const float t = ti.getRayTmax();
+        shadeHit(ti,t,ti.getObjectRayOrigin() + t*ti.getObjectRayDirection());
       }
 
       /*! coverage, hit attributes, material and hit IDs for a hit at
-          world distance hit_t whose object-space position is in ray.P */
+          world distance hit_t and object-space position objectP */
       static BARNEY_PROGRAM_INLINE __rtc_device
-      void shadeHit(rtc::TraceInterface &ti, float hit_t)
+      void shadeHit(rtc::TraceInterface &ti, float hit_t, vec3f objectP)
       {
         const int primID = ti.getPrimitiveIndex();
         const auto &self = *(const Spheres::DD*)ti.getProgramData();
@@ -179,11 +182,6 @@ namespace BARNEY_NS {
 
         float t_hit = hit_t;
           
-        // vec3f org = ti.getWorldRayOrigin(); 
-        // vec3f dir = ti.getWorldRayDirection();
-        /*! isec code has temporarily stored object-space hit position
-          in ray.P, see below! */
-        vec3f objectP = ray.P;
         vec3f worldP = ti.transformPointFromObjectToWorldSpace(objectP);
           
         vec3f objectCenter
@@ -201,7 +199,7 @@ namespace BARNEY_NS {
         objectP = objectCenter + (objectRadius+eps)*objectN;
     
         vec3f worldN
-          = ti.transformVectorFromObjectToWorldSpace(objectN);
+          = ti.transformNormalFromObjectToWorldSpace(objectN);
 
         HitAttributes hitData;
         hitData.worldPosition   = worldP;
@@ -277,7 +275,6 @@ namespace BARNEY_NS {
               = world.instIDToUserInstID
               ? world.instIDToUserInstID[instID]
               : instID;
-            globals.hitIDs[rayID].instID = world.rank;
             globals.hitIDs[rayID].objID  = self.userID;
             globals.hitIDs[rayID].depth  = depth;
           }

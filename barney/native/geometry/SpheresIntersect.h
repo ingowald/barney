@@ -14,17 +14,17 @@ namespace BARNEY_NS {
 #if RTC_DEVICE_CODE
     /*! Geometry-only ray/sphere test for the current primitive, with the
         "move the origin" trick (Ray Tracing Gems 2). On a hit closer than
-        the current tMax this stores the object-space hit position in
-        ray.P (read back when the hit is shaded), writes the world-space
-        distance to 'out_hit_t' and returns true. Shared by the legacy
-        intersect program and the split trace kernel so both produce
-        bit-identical hits. */
+        the current tMax this writes the world-space distance to
+        'out_hit_t' and the object-space hit position to 'out_objectP',
+        and returns true. Nothing is written to the ray: it may hold an
+        earlier hit, and this one can still be rejected. Shared by the
+        legacy intersect program and the split trace kernel. */
     BARNEY_PROGRAM_INLINE __rtc_device
-    bool spheresIntersectGeometry(rtc::TraceInterface &ti, float &out_hit_t)
+    bool spheresIntersectGeometry(rtc::TraceInterface &ti, float &out_hit_t,
+                                  vec3f &out_objectP)
     {
       const int primID = ti.getPrimitiveIndex();
       const auto &self = *(const Spheres::DD*)ti.getProgramData();
-      auto &ray = *(Ray*)ti.getPRD();
 
       vec3f center = self.origins[primID];
       float radius = self.radii?self.radii[primID]:self.defaultRadius;
@@ -62,9 +62,7 @@ namespace BARNEY_NS {
 
       if (hit_t >= t_max) return false;
 
-      // "abuse" ray.P to store local sphere coordinate
-      vec3f osPositionOfHit = /*shifted!*/org + /*shifted!*/hit_t*dir;
-      ray.P = osPositionOfHit;
+      out_objectP = /*shifted!*/org + /*shifted!*/hit_t*dir;
 
       out_hit_t = hit_t + t_move;
       return true;
@@ -75,7 +73,8 @@ namespace BARNEY_NS {
       static inline __rtc_device void intersect(rtc::TraceInterface &ti)
       {
         float hit_t;
-        if (spheresIntersectGeometry(ti,hit_t))
+        vec3f objectP;
+        if (spheresIntersectGeometry(ti,hit_t,objectP))
           ti.reportIntersection(hit_t,0);
       }
     };

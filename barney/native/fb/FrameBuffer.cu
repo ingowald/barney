@@ -14,30 +14,26 @@
 namespace BARNEY_NS {
   namespace native {
     
-    RTC_IMPORT_COMPUTE2D(linearToFixed8);
-
     FrameBuffer::FrameBuffer(Context *context,
-                             const DevGroup::SP &devices,
                              const bool isOwner)
-      : Object(context),
-        isOwner(isOwner),
-        devices(devices)
+      : Object(context->devices[0]),
+        isOwner(isOwner)
     {
       if (FromEnv::explicitlyDisabled("denoise")) {
         if (context->myRank() == 0)
           std::cout << "#bn: denoising explicitly disabled in env-config." << std::endl;
         enableDenoising = false;
       }
-      perLogical.resize(devices->numLogical);
-      for (auto device : *devices) {
-        getPLD(device)->tiledFB
+      tiledFBs.resize(context->devices.size());
+      for (auto device : context->devices) {
+        tiledFBs[device->deviceIdx]
+        // getPLD(device)->tiledFB
           = TiledFB::create(device,context->deviceWeNeedToCopyToForFBMap,this);
       }
 
       Device *device = getDenoiserDevice();
       assert(device);
       denoiser = device->rtc->createDenoiser();
-      linear_toFixed8 = createCompute_linearToFixed8(device->rtc);
     }
 
     FrameBuffer::~FrameBuffer()
@@ -45,13 +41,19 @@ namespace BARNEY_NS {
       freeResources();
       delete denoiser;
       denoiser = 0;
-      delete linear_toFixed8;
-      linear_toFixed8 = 0;
     }
 
+    std::string FrameBuffer::toString() const 
+    { return "<FrameBuffer(base)>"; }
+    
     bool FrameBuffer::needHitIDs() const
     {
       return channels & (BN_FB_PRIMID|BN_FB_INSTID|BN_FB_OBJID|BN_FB_MOTION);
+    }
+
+    bool FrameBuffer::needDepth() const
+    {
+      return channels & BN_FB_DEPTH;
     }
 
     bool FrameBuffer::set1i(const std::string &member, const int &value)
@@ -108,31 +110,27 @@ namespace BARNEY_NS {
       }      
     }
 
-    struct LinearToFixed8 {
-      uint32_t *out;
-      vec4f    *in;
-      vec2i numPixels;
-      bool SRGB;
-#if RTC_DEVICE_CODE
-      __rtc_device void run(const rtc::ComputeInterface &ci);
-#endif
-    };
-
-#if RTC_DEVICE_CODE
-    __rtc_device void LinearToFixed8::run(const rtc::ComputeInterface &ci)
+    __rtc_global
+    void linearToFixed8(const rtc::ComputeInterface &ci,
+                        uint32_t *out,
+                        vec4f    *in,
+                        vec2i numPixels,
+                        bool SRGB)
     {
-      int ix = ci.getThreadIdx().x+ci.getBlockIdx().x*ci.getBlockDim().x;
+#if RTC_DEVICE_CODE
+      int ix = ci.getLaunchIndex().x;
       if (ix >= numPixels.x) return;
-      int iy = ci.getThreadIdx().y+ci.getBlockIdx().y*ci.getBlockDim().y;
+      int iy = ci.getLaunchIndex().y;
       if (iy >= numPixels.y) return;
       int idx = ix+numPixels.x*iy;
       vec4f v = in[idx];
+
       v = saturate(v);
       if (SRGB)
         (vec3f&)v = linear_to_srgb((vec3f&)v);
       out[idx] = make_rgba(v);
-    }
 #endif
+    }
 
     // ------------------------------------------------------------------
     // Nearest-neighbor 2x upscale kernels (for AI upscaling mode)
@@ -160,11 +158,11 @@ namespace BARNEY_NS {
     void FrameBuffer::resetAccumulation()
     {
       accumID = 0;
-      for (auto device : *devices) {
+      for (auto device : context->devices) {
         SetActiveGPU forDuration(device);
-        auto pld = getPLD(device);
-        if (!pld || !pld->tiledFB) continue;
-        auto &tfb = *pld->tiledFB;
+        // auto pld = getPLD(device);
+        // if (!pld || !pld->tiledFB) continue;
+        auto &tfb = *getFor(device);
         if (tfb.auxTiles.motion) {
           device->rtc->memsetAsync(tfb.auxTiles.motion, 0,
                                    size_t(tfb.numActiveTilesThisGPU)
@@ -221,6 +219,8 @@ namespace BARNEY_NS {
 
     void FrameBuffer::finalizeFrame()
     {
+      if (isAltFrame) { return; }
+      
       // make sure all devices are done with rendering (one local device:
       // the gather kernels queue behind shading on the same stream)
       if (!gatherIsStreamOrdered())
@@ -265,7 +265,7 @@ namespace BARNEY_NS {
         }
       }
 
-      if (channels & BN_FB_DEPTH)
+      if (channels & BN_FB_DEPTH) 
         gatherAuxChannel(BN_FB_DEPTH);
       if (channels & BN_FB_PRIMID)
         gatherAuxChannel(BN_FB_PRIMID);
@@ -319,10 +319,16 @@ namespace BARNEY_NS {
         case BN_UFIXED8_RGBA_SRGB: {
           bool srgb = (requestedFormat == BN_UFIXED8_RGBA_SRGB);
           vec2ui bs(8,8);
-          LinearToFixed8 args = {
-            (uint32_t*)linearColorChannel, colorSrc, outDims, srgb
-          };
-          linear_toFixed8->launch(divRoundUp(vec2ui(outDims),bs),bs,&args);
+          vec2ui nb = divRoundUp(vec2ui(outDims),bs);
+          __rtc_launch(/* device */
+                       device->rtc,
+                       /* kernel */
+                       linearToFixed8,
+                       /* launch dims */
+                       nb,bs,
+                       /* args */
+                       (uint32_t*)linearColorChannel, colorSrc, outDims, srgb
+                      );
           device->rtc->copy(appMemory,linearColorChannel,
                             outDims.x*outDims.y*sizeof(uint32_t));
         } break;
@@ -353,19 +359,23 @@ namespace BARNEY_NS {
     {
       if (!appMemory) return;
 
-      if (!isOwner) {
+      if (!isOwner || accumID == 0) {
         // iw 'in theory' apps shoudln't even call map on any rank other
         // thank rank 0, but if they do, let's report them valid black,
         // zero-opacity, depth-infinity frame in case the app wants to
         // do compositing with that.
+        //
+        // Same if nothing has been rendered (since the last resize or
+        // accum reset): the linear/denoiser buffers have never been
+        // filled by finalizeFrame(), and running the denoiser on them
+        // fails (accumID-1 underflows the fade-out blend factor).
         int numPixels = this->numPixels.x * this->numPixels.y;
         if (channel == BN_FB_DEPTH) {
           for (int i=0;i<numPixels;i++)
             ((float*)appMemory)[i] = BARNEY_INF;
           return;
         }
-        if (channel == BN_FB_DEPTH ||
-            channel == BN_FB_PRIMID ||
+        if (channel == BN_FB_PRIMID ||
             channel == BN_FB_INSTID ||
             channel == BN_FB_OBJID) {
           for (int i=0;i<numPixels;i++)
@@ -377,9 +387,21 @@ namespace BARNEY_NS {
             ((vec4f*)appMemory)[i] = vec4f(0.f,0.f,0.f,0.f);
           return;
         }
-        if (channel == BN_FB_COLOR && requestedFormat == BN_UFIXED8_RGBA) {
+        if (channel == BN_FB_COLOR &&
+            (requestedFormat == BN_UFIXED8_RGBA ||
+             requestedFormat == BN_UFIXED8_RGBA_SRGB)) {
           for (int i=0;i<numPixels;i++)
             ((uint32_t*)appMemory)[i] = 0x00000000;
+          return;
+        }
+        if (channel == BN_FB_NORMAL) {
+          for (int i=0;i<numPixels;i++)
+            ((vec3f*)appMemory)[i] = vec3f(0.f);
+          return;
+        }
+        if (channel == BN_FB_MOTION) {
+          for (int i=0;i<numPixels;i++)
+            ((vec2f*)appMemory)[i] = vec2f(0.f);
           return;
         }
         return;
@@ -437,10 +459,12 @@ namespace BARNEY_NS {
 
     void FrameBuffer::resize(BNDataType colorFormat,
                              vec2i size,
-                             uint32_t channels)
+                             uint32_t channels,
+                             bool isAltFrame)
     {
       this->channels = channels;
       this->colorChannelFormat = colorFormat;
+      this->isAltFrame = isAltFrame;
 
       freeResources();
 
@@ -459,16 +483,15 @@ namespace BARNEY_NS {
       }
 
       // tiles render at renderPixels
-      for (auto device : *devices) {
+      for (auto device : context->devices) 
         getFor(device)->resize(channels, renderPixels);
-      }
 
       size_t sizeOfPixel
         = (colorFormat == BN_FLOAT4)
         ? sizeof(vec4f)
         : sizeof(uint32_t);
 
-      if (isOwner) {
+      if (isOwner && !isAltFrame) {
         auto rtc = getDenoiserDevice()->rtc;
         int dpNP = numPixels.x * numPixels.y;   // display pixels
         int rpNP = renderPixels.x * renderPixels.y; // render pixels
@@ -500,27 +523,27 @@ namespace BARNEY_NS {
       }
     }
 
-    FrameBuffer::PLD *FrameBuffer::getPLD(Device *device)
-    {
-      assert(device);
-      assert(device->contextRank() >= 0);
-      assert(device->contextRank() < perLogical.size());
-      return &perLogical[device->contextRank()];
-    }
+    // FrameBuffer::PLD *FrameBuffer::getPLD(Device *device)
+    // {
+    //   assert(device);
+    //   assert(device->contextRank() >= 0);
+    //   assert(device->contextRank() < perLogical.size());
+    //   return &perLogical[device->contextRank()];
+    // }
 
     TiledFB *FrameBuffer::getFor(Device *device)
     {
-      auto pld = getPLD(device);
-      assert(pld);
-      return pld->tiledFB.get();
+      return tiledFBs[device->deviceIdx].get();
+      // auto pld = getPLD(device);
+      // assert(pld);
+      // return pld->tiledFB.get();
     }
 
     Device *FrameBuffer::getDenoiserDevice() const
     {
-      return (*devices)[0];
+      return context->devices[0];
     }
 
-    RTC_EXPORT_COMPUTE2D(linearToFixed8,LinearToFixed8);
   }
 }
 

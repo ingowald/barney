@@ -15,45 +15,45 @@ namespace BARNEY_NS {
     BlockStructuredCuBQLSampler
     ::BlockStructuredCuBQLSampler(BlockStructuredField *field)
       : field(field),
-        devices(field->devices)
+        device(field->device)
     {
-      perLogical.resize(devices->numLogical);
+      // perLogical.resize(devices->numLogical);
     }
 
-    BlockStructuredCuBQLSampler::PLD *
-    BlockStructuredCuBQLSampler::getPLD(Device *device) 
-    {
-      assert(device);
-      assert(device->contextRank() >= 0);
-      assert(device->contextRank() < perLogical.size());
-      return &perLogical[device->contextRank()];
-    }
+    // BlockStructuredCuBQLSampler::PLD *
+    // BlockStructuredCuBQLSampler::getPLD(Device *device) 
+    // {
+    //   assert(device);
+    //   assert(device->contextRank() >= 0);
+    //   assert(device->contextRank() < perLogical.size());
+    //   return &perLogical[device->contextRank()];
+    // }
   
     BlockStructuredCuBQLSampler::DD
-    BlockStructuredCuBQLSampler::getDD(Device *device)
+    BlockStructuredCuBQLSampler::getDD()
     {
       DD dd;
-      (BlockStructuredField::DD &)dd = field->getDD(device);
-      dd.bvh = getPLD(device)->bvh;
-      dd.lut = getPLD(device)->lut;
+      (BlockStructuredField::DD &)dd = field->getDD();
+      dd.bvh = bvh;
+      dd.lut = lut;
       return dd;
     }
 
     /*! see Lut in the header; fields that do not qualify keep the BVH */
-    void BlockStructuredCuBQLSampler::buildLut(Device *device, PLD *pld)
+    void BlockStructuredCuBQLSampler::buildLut(Device *device)
     {
-      if (pld->lut.table) return;
+      if (lut.table) return;
       const char *env = getenv("BARNEY_AMR_LUT");
       if (env && atoi(env) == 0) return;
       const int n = field->numBlocks;
       std::vector<vec3i> org(n), dims(n);
       std::vector<int> lev(n);
       auto rtc = device->rtc;
-      rtc->copy(org.data(), field->perBlock.origins->getDD(device), n*sizeof(vec3i));
-      rtc->copy(dims.data(),field->perBlock.dims->getDD(device),    n*sizeof(vec3i));
-      rtc->copy(lev.data(), field->perBlock.levels->getDD(device),  n*sizeof(int));
+      rtc->copy(org.data(), field->perBlock.origins->getDD(), n*sizeof(vec3i));
+      rtc->copy(dims.data(),field->perBlock.dims->getDD(),    n*sizeof(vec3i));
+      rtc->copy(lev.data(), field->perBlock.levels->getDD(),  n*sizeof(int));
       std::vector<uint64_t> ofs(n);
-      rtc->copy(ofs.data(), field->perBlock.offsets->getDD(device), n*sizeof(uint64_t));
+      rtc->copy(ofs.data(), field->perBlock.offsets->getDD(), n*sizeof(uint64_t));
       rtc->sync();
       // the entry's w holds the block's scalar offset (saves the dependent
       // perBlock.offsets load per level); needs 32-bit offsets
@@ -261,7 +261,7 @@ namespace BARNEY_NS {
            for (auto &t : pool) t.join();
             uint16_t *ds = (uint16_t *)rtc->allocMem(sub.size()*sizeof(uint16_t));
             rtc->copy(ds, sub.data(), sub.size()*sizeof(uint16_t));
-            pld->lut.sub = ds;
+            lut.sub = ds;
           }
           // per leaf: hint = the level with the most block volume in it,
           // probed first (bits 16..19, valid bit 20)
@@ -290,7 +290,7 @@ namespace BARNEY_NS {
           }
           uint32_t *dl = (uint32_t *)rtc->allocMem(lm.size()*sizeof(uint32_t));
           rtc->copy(dl, lm.data(), lm.size()*sizeof(uint32_t));
-          pld->lut.lmask = dl; pld->lut.lmDims = lmDims; pld->lut.lmLog2F = lg;
+          lut.lmask = dl; lut.lmDims = lmDims; lut.lmLog2F = lg;
           // mean levels per (volume-weighted) point, for the log
           std::function<double(size_t,int)> avg = [&](size_t e, int) -> double {
             if (!(lm[e] & 0x80000000u)) return __builtin_popcount(lm[e] & 0xffffu);
@@ -321,14 +321,14 @@ namespace BARNEY_NS {
           }
           uint32_t *dn = (uint32_t *)rtc->allocMem(nb.size()*sizeof(uint32_t));
           rtc->copy(dn, nb.data(), nb.size()*sizeof(uint32_t));
-          pld->lut.nbr = (const uint4 *)dn;
+          lut.nbr = (const uint4 *)dn;
         }
       }
       uint4 *d = (uint4 *)rtc->allocMem(size*sizeof(uint4));
       rtc->copy(d, table.data(), size*sizeof(uint4));
       rtc->sync();
-      pld->lut.table = d; pld->lut.mask = size-1; pld->lut.log2B = log2B;
-      pld->lut.numLevels = numLevels; pld->lut.nested = nested;
+      lut.table = d; lut.mask = size-1; lut.log2B = log2B;
+      lut.numLevels = numLevels; lut.nested = nested;
       std::cout << "#bn.bsfield: block lookup table: " << n << " bricks of " << B0.x
                 << "^3, " << numLevels << " levels, " << size << " slots, nested="
                 << nested << std::endl;
@@ -337,51 +337,47 @@ namespace BARNEY_NS {
     void BlockStructuredCuBQLSampler::build()
     {
       int numPrims = field->numBlocks;
-      for (auto device : *devices) {
-        PLD *pld = getPLD(device);
-        { SetActiveGPU forDuration(device); buildLut(device,pld); }
-        bvh_t &bvh = pld->bvh;
-        if (bvh.nodes != nullptr) {
-          /* BVH already built! */
-          continue;
-        }
-
-        std::cout << "------------------------------------------" << std::endl;
-        std::cout << "building BlockStructuredCuBQL BVH!" << std::endl;
-        std::cout << "------------------------------------------" << std::endl;
-
-        SetActiveGPU forDuration(device);
-
-        box3f *primBounds
-          = (box3f*)device->rtc->allocMem(numPrims*sizeof(box3f));
-        range1f *valueRanges
-          = (range1f*)device->rtc->allocMem(numPrims*sizeof(range1f));
-        field->computeElementBBs(device,primBounds,valueRanges);
-        device->rtc->sync();
-#if BARNEY_RTC_CPU || defined(__HIPCC__)
-        cuBQL::cpu::spatialMedian(bvh,
-                                  (const cuBQL::box_t<float,3>*)primBounds,
-                                  numPrims,
-                                  cuBQL::BuildConfig());
-#else
-        /*! make sure to have cubql use regular device memory, not async
-          mallocs; else we may allocate all memory on the first gpu */
-        cuBQL::DeviceMemoryResource memResource;
-        cuBQL::gpuBuilder(bvh,
-                          (const cuBQL::box_t<float,3>*)primBounds,
-                          numPrims,
-                          cuBQL::BuildConfig(),
-                          0,
-                          memResource);
-#endif
-        device->rtc->sync();
-        device->rtc->freeMem(primBounds);
-        device->rtc->freeMem(valueRanges);
-    
-        std::cout << OWL_TERMINAL_LIGHT_GREEN
-                  << "#bn.bsfield: cubql bvh built ..."
-                  << OWL_TERMINAL_DEFAULT << std::endl;
+      { SetActiveGPU forDuration(device); buildLut(device); }
+      if (bvh.nodes != nullptr) {
+        /* BVH already built! */
+        return;
       }
+
+      std::cout << "------------------------------------------" << std::endl;
+      std::cout << "building BlockStructuredCuBQL BVH!" << std::endl;
+      std::cout << "------------------------------------------" << std::endl;
+
+      SetActiveGPU forDuration(device);
+
+      box3f *primBounds
+        = (box3f*)device->rtc->allocMem(numPrims*sizeof(box3f));
+      range1f *valueRanges
+        = (range1f*)device->rtc->allocMem(numPrims*sizeof(range1f));
+      field->computeElementBBs(device,primBounds,valueRanges);
+      device->rtc->sync();
+#if BARNEY_RTC_CPU || defined(__HIPCC__)
+      cuBQL::cpu::spatialMedian(bvh,
+                                (const cuBQL::box_t<float,3>*)primBounds,
+                                numPrims,
+                                cuBQL::BuildConfig());
+#else
+      /*! make sure to have cubql use regular device memory, not async
+        mallocs; else we may allocate all memory on the first gpu */
+      cuBQL::DeviceMemoryResource memResource;
+      cuBQL::gpuBuilder(bvh,
+                        (const cuBQL::box_t<float,3>*)primBounds,
+                        numPrims,
+                        cuBQL::BuildConfig(),
+                        0,
+                        memResource);
+#endif
+      device->rtc->sync();
+      device->rtc->freeMem(primBounds);
+      device->rtc->freeMem(valueRanges);
+    
+      std::cout << OWL_TERMINAL_LIGHT_GREEN
+                << "#bn.bsfield: cubql bvh built ..."
+                << OWL_TERMINAL_DEFAULT << std::endl;
     }
 
   }

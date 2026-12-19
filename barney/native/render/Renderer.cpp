@@ -10,8 +10,8 @@ namespace BARNEY_NS {
     
     /*! the base class for _any_ other type of object/actor in the
       barney class hierarchy */
-    Renderer::Renderer(Context *context)
-      : Object(context)
+    Renderer::Renderer(Device *device)
+      : Object(device)
     {}
 
     /*! pretty-printer for printf-debugging */
@@ -20,21 +20,17 @@ namespace BARNEY_NS {
       return "barney::Renderer";
     }
 
-    Renderer::SP Renderer::create(Context *context)
-    { return std::make_shared<Renderer>(context); }
-
     void Renderer::commit()
     {
-      bgColor         = staged.bgColor;
-      ambientRadiance = staged.ambientRadiance;
-      pathsPerPixel   = staged.pathsPerPixel;
-      bgTexture       = staged.bgTexture;
-      cutPlane        = staged.cutPlane;
-#if BARNEY_USE_MULTI_SCATTERING
-      maxVolumeBounces = staged.maxVolumeBounces;
+      bgColor            = staged.bgColor;
+      ambientRadiance    = staged.ambientRadiance;
+      pathsPerPixel      = staged.pathsPerPixel;
+      bgTexture          = staged.bgTexture;
+      bgSpecified        = staged.bgSpecified;
+      cutPlane           = staged.cutPlane;
+      maxVolumeBounces   = staged.maxVolumeBounces;
       volumeMultiScatter = staged.volumeMultiScatter;
-#endif
-      sampleLimit     = staged.sampleLimit;
+      sampleLimit        = staged.sampleLimit;
     }
   
     bool Renderer::setObject(const std::string &member,
@@ -68,6 +64,10 @@ namespace BARNEY_NS {
         staged.pathsPerPixel = value;
         return true;
       }
+      if (member == "bgSpecified") {
+        staged.bgSpecified = (value != 0);
+        return true;
+      }
       if (member == "crosshairs") {
         staged.crosshairs = value;
         return true;
@@ -76,7 +76,6 @@ namespace BARNEY_NS {
         staged.sampleLimit = value;
         return true;
       }
-#if BARNEY_USE_MULTI_SCATTERING
       if (member == "maxVolumeBounces") {
         staged.maxVolumeBounces = value;
         return true;
@@ -85,7 +84,6 @@ namespace BARNEY_NS {
         staged.volumeMultiScatter = value;
         return true;
       }
-#endif
       return false;
     }
   
@@ -104,20 +102,19 @@ namespace BARNEY_NS {
       return false;
     }
 
-    Renderer::DD Renderer::getDD(Device *device) const
+    Renderer::DD Renderer::getDD() const
     {
       Renderer::DD dd;
       dd.bgColor = bgColor;
       dd.bgTexture
-        = bgTexture ? bgTexture->getTextureObject(device)
+        = bgTexture ? bgTexture->getTextureObject()
         : 0;
+      dd.bgSpecified = bgSpecified;
       dd.ambientRadiance = ambientRadiance;
       dd.pathsPerPixel = pathsPerPixel;
       dd.cutPlane = cutPlane;
-#if BARNEY_USE_MULTI_SCATTERING
       dd.maxVolumeBounces = maxVolumeBounces;
       dd.volumeMultiScatter = volumeMultiScatter;
-#endif
       return dd;
     }
 

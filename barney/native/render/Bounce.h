@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+
 #pragma once
 
 #include <bit>
@@ -14,10 +15,22 @@
 
 namespace BARNEY_NS {
 namespace native {
+constexpr int MAX_PATH_DEPTH = 10;
+constexpr int MAX_DIFFUSE_BOUNCES = 1;
+
 #if RTC_DEVICE_CODE
+
 inline __rtc_device float safe_eps(float f, vec3f v)
 {
   return max(f, 1e-6f * reduce_max(abs(v)));
+}
+
+// A diffuse proposal past the diffuse bounce budget is discarded, so its
+// density is not part of the continuation estimator.
+inline __rtc_device float continuationPdf(
+    float pdf, float diffusePdf, bool isDiffuseBudgetSpent)
+{
+  return isDiffuseBudgetSpent ? max(pdf - diffusePdf, 0.f) : pdf;
 }
 
 inline __rtc_device bool hasEnvironment(
@@ -29,6 +42,7 @@ inline __rtc_device bool hasEnvironment(
 inline __rtc_device int lightCount(const World::DD &w, const Renderer::DD &r)
 {
   return w.numQuadLights + w.numDirLights + w.numPointLights
+      + w.numSpotLights
       + int(hasEnvironment(w, r));
 }
 
@@ -83,6 +97,40 @@ inline __rtc_device bool sampleLights(Light::Sample &s,
     s.direction = delta / s.distance;
     s.radiance = light.radianceTowards(P) / d2;
     s.delta = true;
+  } else if ((index -= w.numPointLights) < w.numSpotLights) {
+    // spot light, or ring light (a spot light with a Lambertian disk or
+    // annulus as emitter)
+    const auto &light = w.spotLights[index];
+    vec3f lightP = light.position;
+    if (light.area > 0.f) {
+      // uniform sample on the (transformed) ring
+      const float rho = sqrtf(
+          light.innerFrac2 + random() * (1.f - light.innerFrac2));
+      const float phi = TWO_PI * random();
+      lightP = lightP + (rho * cosf(phi)) * light.du
+          + (rho * sinf(phi)) * light.dv;
+    }
+    const vec3f delta = lightP - P;
+    const float d2 = dot(delta, delta);
+    if (!(d2 > 0.f))
+      return false;
+    s.distance = sqrtf(d2);
+    s.direction = delta / s.distance;
+    const float cosine = -dot(light.axis, s.direction);
+    float profile = light.coneWeight(cosine);
+    if (light.lambertian)
+      profile *= fmaxf(cosine, 0.f);
+    if (!(profile > 0.f))
+      return false;
+    if (light.area > 0.f) {
+      // the ring's radiance is that along its axis; the Lambertian
+      // cosine is part of the area-to-solid-angle conversion
+      s.radiance = light.color * (light.emission * light.coneWeight(cosine));
+      s.pdf = d2 / (light.area * cosine);
+    } else {
+      s.radiance = light.color * (light.emission * profile / d2);
+      s.delta = true;
+    }
   } else {
     if (w.envMapLight.texture) {
       s = w.envMapLight.sample(random);
@@ -122,23 +170,29 @@ inline __rtc_device void bounce(const World::DD &world,
     PathState &state,
     Ray &shadowRay,
     PathState &shadowState,
-    int depth)
+/* primary rays have generation 0, first bounce rays (as well as first
+   shadow ray) are generation 1, etc */ 
+    int generation)
 {
   const bool missed = !ray.hadHit();
   if (ray.isShadowRay) {
     if (missed)
       fragment = (vec3f)state.throughput * (float)state.misWeight;
-    ray.tMax = -1.f;
+    ray.markAsInvalid();
     return;
   }
   if (missed) {
-    fragment = depth == 0
-        ? (world.envMapLight.texture
-                  ? radianceFromEnv(world, renderer, ray)
-                  : vec3f(ray.missColor.x, ray.missColor.y, ray.missColor.z))
-        : (vec3f)state.throughput * radianceFromEnv(world, renderer, ray)
-            * (float)state.misWeight;
-    ray.tMax = -1.f;
+    // Only primary rays ever see the background, and an explicitly
+    // specified one takes precedence over the env map.
+    fragment
+      = (generation == 0)
+      ? (world.envMapLight.texture && world.envMapLight.visible
+         && !renderer.bgSpecified
+         ? radianceFromEnv(world, renderer, ray)
+         : vec3f(ray.missColor.x, ray.missColor.y, ray.missColor.z))
+      : state.throughput * radianceFromEnv(world, renderer, ray)
+      * (float)state.misWeight;
+    ray.markAsInvalid();
     return;
   }
   const vec3f geometricNormal = ray.getGeometricNormal();
@@ -157,6 +211,21 @@ inline __rtc_device void bounce(const World::DD &world,
   interaction.insideMedium = ray.isInMedium;
   const float epsilon = safe_eps(1e-4f, interaction.P);
   Random random(ray.rngSeed, std::bit_cast<uint32_t>(ray.tMax));
+  bool canContinue = generation < MAX_PATH_DEPTH;
+  const bool isDiffuseBudgetSpent =
+      state.numDiffuseBounces >= MAX_DIFFUSE_BOUNCES;
+  // Degenerate surfaces also lack a normal, so only the BSDF type identifies
+  // a volume collision.
+  const bool isPhaseFunction = bsdf.type == PackedBSDF::TYPE_HGPhase
+      || bsdf.type == PackedBSDF::TYPE_SimplePhase;
+  if (isPhaseFunction) {
+#if BARNEY_USE_MULTI_SCATTERING
+    canContinue = canContinue && renderer.volumeMultiScatter
+        && state.numVolumeBounces < renderer.maxVolumeBounces;
+#else
+    canContinue = false;
+#endif
+  }
   Light::Sample light;
   if (sampleLights(light, world, renderer, interaction.P, random)) {
     const EvalRes e = LAMBERT
@@ -169,8 +238,10 @@ inline __rtc_device void bounce(const World::DD &world,
           volume ? V : (dot(orientedGeometricNormal, light.direction) > 0.f ? orientedGeometricNormal : -orientedGeometricNormal);
       makeShadowRay(shadowRay,
           shadowState,
-          directLightContribution(incoming, e, light.radiance,
-                                  probability, light.environment),
+          directLightContribution(incoming, e, light.radiance, probability,
+              light.environment && canContinue
+                  ? continuationPdf(e.pdf, e.diffusePdf, isDiffuseBudgetSpent)
+                  : 0.f),
           interaction.P + epsilon * offset,
           light.direction,
           light.distance * (1.f - 2.f * epsilon));
@@ -181,8 +252,8 @@ inline __rtc_device void bounce(const World::DD &world,
       shadowState.pixelID = state.pixelID;
     }
   }
-  ray.tMax = -1.f;
-  if (depth >= 10)
+  ray.markAsInvalid();
+  if (!canContinue)
     return;
 #if BARNEY_SHADE_SKIP_SCATTER
   /* a Lambertian scatter is DIFFUSE or invalid: either way no bounce ray
@@ -200,22 +271,16 @@ inline __rtc_device void bounce(const World::DD &world,
     bsdf.scatter(s, interaction, random);
   if (!s.valid())
     return;
-  const bool transmission = s.event == ScatterResult::TRANSMISSION;
+  const bool transmission = (s.event == ScatterResult::TRANSMISSION);
   if (!volume
-      && (transmission ? dot(orientedGeometricNormal, s.dir) >= 0.f : dot(orientedGeometricNormal, s.dir) <= 0.f))
+      && (transmission
+          ? dot(orientedGeometricNormal, s.dir) >= 0.f
+          : dot(orientedGeometricNormal, s.dir) <= 0.f))
     return;
-  if (s.event == ScatterResult::VOLUME_EVENT) {
-#if BARNEY_USE_MULTI_SCATTERING
-    if (!renderer.volumeMultiScatter
-        || state.numVolumeBounces >= renderer.maxVolumeBounces)
-      return;
+  if (s.event == ScatterResult::VOLUME_EVENT)
     state.numVolumeBounces = state.numVolumeBounces + 1;
-#else
-    return;
-#endif
-  }
   if (s.type == ScatterResult::DIFFUSE) {
-    if (state.numDiffuseBounces >= 1)
+    if (isDiffuseBudgetSpent)
       return;
     state.numDiffuseBounces = state.numDiffuseBounces + 1;
   }
@@ -228,7 +293,12 @@ inline __rtc_device void bounce(const World::DD &world,
     ray.isInMedium = !ray.isInMedium;
   state.throughput = incoming * s.weight;
   const float lightPdf = environmentProbability(world, renderer, ray.dir);
-  state.misWeight = s.delta ? 1.f : s.pdf / (s.pdf + lightPdf);
+  // Without a competing environment density the weight is irrelevant, and
+  // dividing by a fully diffuse density would not be finite.
+  state.misWeight = (s.delta || lightPdf == 0.f)
+      ? 1.f
+      : s.pdf / (continuationPdf(s.pdf, s.diffusePdf, isDiffuseBudgetSpent)
+            + lightPdf);
 }
 #endif
 

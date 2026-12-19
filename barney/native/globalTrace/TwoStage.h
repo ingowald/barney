@@ -6,6 +6,7 @@
 
 #include "barney/native/Context.h"
 #include "barney/native/render/Ray.h"
+#include "barney/native/render/HitIDs.h"
 
 namespace BARNEY_NS {
   namespace native {
@@ -28,6 +29,11 @@ namespace BARNEY_NS {
     
       RayOnly *raysOnly[2] = { 0, 0 };
       HitOnly *hitsOnly[2] = { 0, 0 };
+      /*! hit IDs (and ID-pass depth), exchanged and reduced exactly
+          like hitsOnly[], but only if trace was asked for hit
+          IDs. hitIDsOnly[0] is also what the local trace writes
+          into */
+      HitIDs  *hitIDsOnly[2] = { 0, 0 };
       int currentReservedSize = 0;
       Ray *stagedRayQueue = 0;
       WorkerTopo *topo;
@@ -41,24 +47,29 @@ namespace BARNEY_NS {
       const bool opt_mpi;
 
       TwoStage(MPIContext *context);
-      void traceRays(GlobalModel *model, uint32_t rngSeed, bool needHitIDs) override;
+      void traceRays(const std::vector<World *> &worlds, uint32_t rngSeed, bool needHitIDs) override;
     
       void ensureAllOurQueuesAreLargeEnough();
       void exchangeHowManyRaysEachDeviceHas();    
       void sendAndReceiveRays_crossNodes();
       void sendAndReceiveRays_intraNode();
-      void exchangeHits_crossNodes();
-      void exchangeHits_intraNode();
+      /*! exchange one kind of per-ray hit data (HitOnly, or HitIDs)
+          between the stages; buffers [0] and [1] are used the same
+          way as hitsOnly[0] and hitsOnly[1] */
+      template<typename T>
+      void exchangeHits_crossNodes(T *const buffers[2]);
+      template<typename T>
+      void exchangeHits_intraNode(T *const buffers[2]);
     
-      void reduceHits_intraNode();
-      void reduceHits_crossNodes();
+      void reduceHits_intraNode(bool needHitIDs);
+      void reduceHits_crossNodes(bool needHitIDs);
 
       int rankOf(int hostIdx, int gpuIdx)
       { return _rankOf[hostIdx*gpusPerHost+gpuIdx]; }
       std::vector<int> _rankOf;
 
       // step 3: trace all rays on each device
-      void traceAllReceivedRays(GlobalModel *model, uint32_t rngSeed, bool needHitIDs);
+      void traceAllReceivedRays(const std::vector<World *> &worlds, uint32_t rngSeed, bool needHitIDs);
 
       Comm &world;
 

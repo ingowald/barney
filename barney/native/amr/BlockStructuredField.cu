@@ -19,14 +19,15 @@ namespace BARNEY_NS {
                          MCIsoSurfaceAccel<BlockStructuredCuBQLSampler>::DD,false,false);
 
     enum { MC_GRID_SIZE = 512 };
+    enum { buildMC_numThreadsPerBlock = 1024 };
 
-    BlockStructuredField::PLD *BlockStructuredField::getPLD(Device *device) 
-    {
-      assert(device);
-      assert(device->contextRank() >= 0);
-      assert(device->contextRank() < perLogical.size());
-      return &perLogical[device->contextRank()];
-    }
+    // BlockStructuredField::PLD *BlockStructuredField::getPLD(Device *device) 
+    // {
+    //   assert(device);
+    //   assert(device->contextRank() >= 0);
+    //   assert(device->contextRank() < perLogical.size());
+    //   return &perLogical[device->contextRank()];
+    // }
 
     __rtc_global
     void BSField_rasterGrids(const rtc::ComputeInterface &ci,
@@ -34,28 +35,28 @@ namespace BARNEY_NS {
                              MCGrid::DD               grid)
     {
 #if RTC_DEVICE_CODE
-      // one compute block per AMR block, its threads stride over the
-      // cells (a coarse cell's basis support spans ~12^3 macro cells:
-      // one thread per AMR block took 11 s for 338K blocks)
-      const int bid = ci.getBlockIdx().x;
-      if (bid >= field.numBlocks) return;
+      const int blockIdx = ci.getBlockIdx().x;//getLaunchIndex().x;
+      if (blockIdx >= field.numBlocks) return;
 
-      const Block block = Block::getFrom(field,bid);
+      const Block block = Block::getFrom(field,blockIdx);
 
-      const vec3i numCells = block.dims;
-      const int n = numCells.x*numCells.y*numCells.z;
-
+      vec3i numCells = block.dims;
+      
       const box3f worldBox = getBox(field.worldBounds);
-      for (int i = ci.getThreadIdx().x; i < n; i += ci.getBlockDim().x) {
-        const int x = i % numCells.x;
-        const int y = (i / numCells.x) % numCells.y;
-        const int z = i / (numCells.x*numCells.y);
-        const box3f cb3 = block.cellBounds({x,y,z});
-        const float scalar = block.getScalar({x,y,z});
-        const box4f cellBounds(vec4f(cb3.lower,scalar),
-                               vec4f(cb3.upper,scalar));
-        rasterBox(grid,worldBox,cellBounds);
-      }
+
+      int numLinearCells = numCells.x*numCells.y*numCells.z;
+      for (int cid=ci.getThreadIdx().x;cid<numLinearCells;
+           cid+=buildMC_numThreadsPerBlock)
+        {
+          int z = cid / (numCells.x*numCells.y);
+          int y = (cid-z*(numCells.x*numCells.y)) / numCells.x;
+          int x = cid % numCells.x;
+          const box3f cb3 = block.cellBounds({x,y,z});
+          const float scalar = block.getScalar({x,y,z});
+          const box4f cellBounds(vec4f(cb3.lower,scalar),
+                                 vec4f(cb3.upper,scalar));
+          rasterBox(grid,worldBox,cellBounds);
+        }
 #endif
     }
   
@@ -65,7 +66,7 @@ namespace BARNEY_NS {
                             const BlockStructuredField::DD dd)
     {
 #if RTC_DEVICE_CODE
-      int tid = ci.launchIndex().x;
+      int tid = ci.getLaunchIndex().x;
       if (tid >= dd.numBlocks)
         return;
 
@@ -84,7 +85,7 @@ namespace BARNEY_NS {
     {
       if (mcGrid) return mcGrid;
 
-      mcGrid = std::make_shared<MCGrid>(devices);
+      mcGrid = std::make_shared<MCGrid>(device);
       auto &grid = *mcGrid;
 
       std::cout << OWL_TERMINAL_BLUE
@@ -105,22 +106,21 @@ namespace BARNEY_NS {
       //        dims.x,
       //        dims.y,
       //        dims.z);
+
       grid.resize(dims);
       grid.gridOrigin = worldBounds.lower;
       grid.gridSpacing = worldBounds.size() * rcp(vec3f(dims));
     
       grid.clearCells();
 
-      for (auto device : *devices) {
         __rtc_launch(device->rtc,
                      BSField_rasterGrids,
-                     numBlocks,128,
-                     this->getDD(device),grid.getDD(device));
-      }
+                     /* one thread block per amr block */numBlocks,
+                     /* 1k threads per amr block */buildMC_numThreadsPerBlock,
+                     this->getDD(),grid.getDD());
     
-      for (auto device : *devices) 
         device->sync();
-    
+
       return mcGrid;
     }
   
@@ -130,26 +130,23 @@ namespace BARNEY_NS {
     
 
   
-    BlockStructuredField::BlockStructuredField(Context *context,
-                                               const DevGroup::SP &devices)
-      : ScalarField(context,devices)
-    {
-      perLogical.resize(devices->numLogical);
-    }
+    BlockStructuredField::BlockStructuredField(Device *device)
+      : SpatialField(device)
+    {}
 
-    BlockStructuredField::DD BlockStructuredField::getDD(Device *device)
+    BlockStructuredField::DD BlockStructuredField::getDD()
     {
       BlockStructuredField::DD dd;
 
       // inherited:
-      (ScalarField::DD &)dd = ScalarField::getDD(device);
+      (SpatialField::DD &)dd = SpatialField::getDD();
     
-      dd.perBlock.origins = (const vec3i *)perBlock.origins->getDD(device);
-      dd.perBlock.dims    = (const vec3i *)perBlock.dims->getDD(device);
-      dd.perBlock.levels  = (const int   *)perBlock.levels->getDD(device);
-      dd.perBlock.offsets = (const uint64_t *)perBlock.offsets->getDD(device);
+      dd.perBlock.origins = (const vec3i *)perBlock.origins->getDD();
+      dd.perBlock.dims    = (const vec3i *)perBlock.dims->getDD();
+      dd.perBlock.levels  = (const int   *)perBlock.levels->getDD();
+      dd.perBlock.offsets = (const uint64_t *)perBlock.offsets->getDD();
 
-      dd.scalars      = (const float *)scalars->getDD(device);
+      dd.scalars      = (const float *)scalars->getDD();
       dd.gridOrigin   = gridOrigin;
       dd.gridSpacing  = gridSpacing;
     
@@ -176,7 +173,7 @@ namespace BARNEY_NS {
                                    BlockStructuredField::DD field)
     {
 #if RTC_DEVICE_CODE
-      const int tid = ci.launchIndex().x;
+      const int tid = ci.getLaunchIndex().x;
       if (tid >= field.numBlocks) return;
 
       Block block = Block::getFrom(field,tid);
@@ -226,14 +223,14 @@ namespace BARNEY_NS {
                    nb,bs,
                    d_primBounds,
                    d_primRanges,
-                   getDD(device));
+                   getDD());
       device->sync();
     }
 
     bool BlockStructuredField::setData(const std::string &member,
                                        const std::shared_ptr<Data> &value)
     {
-      if (ScalarField::setData(member,value)) return true;
+      if (SpatialField::setData(member,value)) return true;
 
       if (member == "grid.origins") {
         perBlock.origins = value->as<PODData>();
@@ -262,7 +259,7 @@ namespace BARNEY_NS {
     bool BlockStructuredField::set3f(const std::string &member,
                                      const vec3f &value)
     {
-      if (ScalarField::set3f(member,value)) return true;
+      if (SpatialField::set3f(member,value)) return true;
       if (member == "gridOrigin") {
         gridOrigin = value;
         return true;
@@ -298,6 +295,7 @@ namespace BARNEY_NS {
       assert(perBlock.dims);
       assert(perBlock.levels);
       assert(perBlock.offsets);
+      invalidateMCs();
 
       numBlocks = (int)perBlock.origins->count;
       assert(numBlocks > 0);
@@ -308,21 +306,20 @@ namespace BARNEY_NS {
       // ==================================================================
       // compute world bounds
       // ==================================================================
-      {
-        auto dev = (*devices)[0];
-        SetActiveGPU forDuration(dev);
-        auto rtc = dev->rtc;
-        box3f *d_worldBounds = (box3f *)rtc->allocMem(sizeof(box3f));
-        rtc->copy(d_worldBounds,&worldBounds,sizeof(worldBounds));
-        __rtc_launch(// dev and kernel
-                     rtc,computeWorldBounds,
-                     // launch config
-                     divRoundUp(numBlocks,128),128,
-                     // kernel args
-                     d_worldBounds,getDD(dev));
-        rtc->sync();
-        rtc->copy(&worldBounds,d_worldBounds,sizeof(worldBounds));
-      }
+
+      SetActiveGPU forDuration(device);
+      auto rtc = device->rtc;
+      box3f *d_worldBounds = (box3f *)rtc->allocMem(sizeof(box3f));
+      rtc->copy(d_worldBounds,&worldBounds,sizeof(worldBounds));
+      __rtc_launch(// dev and kernel
+                   rtc,computeWorldBounds,
+                   // launch config
+                   divRoundUp(numBlocks,128),128,
+                   // kernel args
+                   d_worldBounds,getDD());
+      rtc->sync();
+      rtc->copy(&worldBounds,d_worldBounds,sizeof(worldBounds));
+      rtc->sync();
     
     }
   }

@@ -15,8 +15,6 @@
 #include "native/fb/FrameBuffer.h"
 #include "native/FromEnv.h"
 #include "native/render/OptixGlobals.h"
-#include "native/GlobalModel.h"
-#include "native/ModelSlot.h"
 #include "native/render/CameraRay.h"
 #if BARNEY_RTC_CUDA
 #endif
@@ -51,23 +49,23 @@ namespace BARNEY_NS {
     void _generateRays(const rtc::ComputeInterface &rt,
                        Camera::DD camera,
                        Renderer::DD renderer,
-                       /*! a unique random number seed value for pixel
-                         and lens jitter; probably just accumID */
+/*! a unique random number seed value for pixel
+  and lens jitter; probably just accumID */
                        int accumID,
-                       /*! full frame buffer size, to check if a given
-                         tile's pixel ID is still valid */
+/*! full frame buffer size, to check if a given
+  tile's pixel ID is still valid */
                        vec2i fbSize,
-                       /*! pointer to a device-side int that tracks the
-                         next write position in the 'write' ray
-                         queue; can be atomically incremented on the
-                         device */
+/*! pointer to a device-side int that tracks the
+  next write position in the 'write' ray
+  queue; can be atomically incremented on the
+  device */
                        int *d_count,
-                       /*! pointer to device-side ray queue to write
-                         newly generated raysinto */
+/*! pointer to device-side ray queue to write
+  newly generated raysinto */
                        SingleQueue rayQueue,
-                       /*! tile descriptors for the tiles that the
-                         frame buffer owns on this device; rays
-                         should only get generated for these tiles */
+/*! tile descriptors for the tiles that the
+  frame buffer owns on this device; rays
+  should only get generated for these tiles */
                        TileDesc *tileDescs,
                        bool enablePerRayDebug,
                        /*! block -> tile slot (Morton order); may be null */
@@ -82,7 +80,7 @@ namespace BARNEY_NS {
                        int lpChunks
                        )
 #if !RTC_DEVICE_CODE
-    ;
+      ;
 #else
     {
 #if BARNEY_RTC_CUDA && defined(__CUDA_ARCH__) && defined(BARNEY_W11B_GPDL) && BARNEY_W11B_GPDL
@@ -263,25 +261,27 @@ namespace BARNEY_NS {
 #endif
   
     void Context::generateRays(Camera *camera,
-                               Renderer *renderer,
+                               const std::vector<Renderer *> &renderers,
                                FrameBuffer *fb,
-                               GlobalModel *model)
+                               const std::vector<World *> &worlds)
     {
-      const bool konly = model && kernelOnlyFrame();
+      const bool konly = !worlds.empty() && kernelOnlyFrame();
+      /* gen-0 hit IDs: also needed for the depth channel */
+      const bool needHitIDs0 = fb->needHitIDs() || fb->needDepth();
       auto getPerRayDebug = [&]()
       {
         const char *fromEnv = getenv("BARNEY_DBG_RENDER");
         return fromEnv && std::stoi(fromEnv);
       };
       static bool enablePerRayDebug = getPerRayDebug();
-      
+
       assert(fb);
       int accumID=fb->accumID;
       // ------------------------------------------------------------------
       // launch all GPUs to do their stuff
       // ------------------------------------------------------------------
       Camera::DD cameraDD = camera->getDD();
-      for (auto device : *devices) {
+      for (auto device : devices) {
         SetActiveGPU forDuration(device);
         TiledFB *devFB = fb->getFor(device);
         RayQueue *rq = device->rayQueue;
@@ -308,9 +308,8 @@ namespace BARNEY_NS {
           bool split = false;
           static const bool noSplit = FromEnv::explicitlyDisabled("raySplit");
           OptixGlobals dd;
-          if (model && devices->size() == 1 && !noSplit) {
-            makeTraceLP(dd,model->modelSlots[0].get(),device,0,
-                        fb->needHitIDs());
+          if (!worlds.empty() && devices.size() == 1 && !noSplit) {
+            makeTraceLP(dd,worlds[device->deviceIdx],device,0,needHitIDs0);
             split = dd.deferResolve && dd.accel != 0;
           }
           const int cap = split ? rq->size : 0;
@@ -333,7 +332,7 @@ namespace BARNEY_NS {
         TraceLPBlob lpBlob{};
         uint4 *d_lp = nullptr;
         if (konly) {
-          prepareTraceLP(model,device,0,fb->needHitIDs());
+          prepareTraceLP(worlds[device->deviceIdx],device,0,needHitIDs0);
           memcpy(&lpBlob,rq->preparedLP,sizeof(lpBlob));
           d_lp = (uint4 *)device->traceRays->d_lpData;
         }
@@ -346,7 +345,7 @@ namespace BARNEY_NS {
               << std::endl;
           std::cout << ss.str();
         }
-        
+
         __rtc_launch(//device
                      device->rtc,
                      //kernel
@@ -356,7 +355,7 @@ namespace BARNEY_NS {
                      GEN_BLOCK,
                      // args
                      cameraDD,
-                     renderer->getDD(device),
+                     renderers[device->deviceIdx]->getDD(),
                      accumID,
                      fb->renderPixels,
                      rq->_d_nextWritePos,
@@ -364,7 +363,7 @@ namespace BARNEY_NS {
                      devFB->tileDescs,
                      enablePerRayDebug,
                      devFB->tileLaunchOrder,
-                     fb->needHitIDs(),
+                     needHitIDs0,
                      d_lp,
                      lpBlob,
                      (int)divRoundUp(traceLPSize(),(size_t)16)

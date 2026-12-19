@@ -7,19 +7,25 @@
 #include "native/Context.h"
 #include "native/fb/TiledFB.h"
 
+/*! if set, we write - and gather/reduce/reconstitute - the aux
+    channels (depth, alpha, objID etc) only on the frist frame being
+    accumulated. */
+#define DO_AUX_CHANNELS_ONLY_ON_FIRST_FRAME 1
+
 namespace BARNEY_NS {
   namespace native {
 
     struct FrameBuffer : public Object {
 
       FrameBuffer(Context *context,
-                  const DevGroup::SP &devices,
+                  // Device *device,
+                  // Context *context,
+                  // const DevGroup::SP &devices,
                   const bool isOwner);
-      virtual ~FrameBuffer();
+      ~FrameBuffer() override;
 
       /*! pretty-printer for printf-debugging */
-      std::string toString() const override
-      { return "<FrameBuffer(base)>"; }
+      std::string toString() const override;
 
       vec2i getNumPixels() const { return numPixels; }
       
@@ -30,13 +36,21 @@ namespace BARNEY_NS {
         are set may get queried by the application (ie those that are
         not set do not have to be stored or even computed */
       virtual void resize(BNDataType colorFormat,
-                  vec2i size,
-                  uint32_t channels);
+                          vec2i size,
+                          uint32_t channels,
+                          bool isAltFrame);
       virtual void resetAccumulation();
 
       void freeResources();
 
+      /*! whether any of the primID/instID/objID (or motion) channels
+          are requested */
       bool needHitIDs() const;
+      /*! whether the depth channel is requested. note that the
+          (non-stochastic) depth value gets computed by the ID pass
+          during trace, so this also requires the trace kernel to
+          write to the ray queue's hitIDs buffer */
+      bool needDepth() const;
 
       void finalizeTiles();
       void finalizeFrame();
@@ -91,13 +105,16 @@ namespace BARNEY_NS {
                         void *appDataPtr,
                         BNDataType requestedFormat);
 
+      // one tiled frame buffer for each device
+      std::vector<TiledFB::SP> tiledFBs;
+      
       TiledFB *getFor(Device *device);
-      struct PLD {
-        TiledFB::SP tiledFB;
-      };
-      PLD *getPLD(Device *device);
+      // struct PLD {
+      //   TiledFB::SP tiledFB;
+      // };
+      // PLD *getPLD(Device *device);
 
-      std::vector<PLD> perLogical;
+      // std::vector<PLD> perLogical;
 
       /*! staging area for gathering/writing pixels into, will be Nx*Ny
         pixels of type as provided specified during resize. This may
@@ -133,6 +150,11 @@ namespace BARNEY_NS {
         numPixels/2 when upscaling) */
       vec2i      renderPixels = {-1,-1};
 
+      /*! if set, then this is a 'altFrame' in which all tiles of the
+          tiledfb get rendered like for any other frame, but which is
+          NOT reconstituted -- and thus, not mappable -- on rank 0 */
+      bool isAltFrame = 0;
+      
       Device *getDenoiserDevice() const;
 
       /*! gather color (and normal, if required for denoising),
@@ -173,13 +195,9 @@ namespace BARNEY_NS {
         in *samples*, not *frames*. */
       uint32_t    accumID = 0;
 
-      /*! kernel that converts from a linear device-side float4 format
-        to a linear device-side ufixed8 format */
-      rtc::ComputeKernel2D *linear_toFixed8 = 0;
-
       const bool  isOwner;
       bool  showCrosshairs = false;
-      DevGroup::SP const devices;
+      // DevGroup::SP const devices;
     };
 
   }
