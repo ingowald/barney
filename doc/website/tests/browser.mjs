@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { chromium } from 'playwright-core'
+import { pages, sections } from '../src/content.js'
+
+const url = process.env.SITE_URL || 'http://127.0.0.1:4173/'
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE })
+const errors = []
+async function open(options) {
+  const context = await browser.newContext(options)
+  const page = await context.newPage()
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('console', message => {
+    if (message.type() === 'error') errors.push(message.text())
+  })
+  await page.goto(url)
+  return { context, page }
+}
+
+try {
+  const { context, page } = await open({ viewport: { width: 1440, height: 900 }, acceptDownloads: true })
+  await page.getByRole('heading', { name: 'Barney', exact: true }).waitFor()
+  const brand = page.getByRole('link', { name: 'Barney documentation home' })
+  await brand.locator('.brand-mark svg').waitFor()
+  assert.equal(await brand.innerText(), 'Barney Docs')
+  await page.waitForFunction(() => {
+    const render = document.querySelector('.hero img')
+    return render?.complete && render.naturalWidth > 400
+  })
+  assert.equal(await page.getByRole('link', { name: /Barney render.*jet flow/i }).count(), 1)
+  await page.evaluate(() => document.fonts.ready)
+  if (process.env.PREVIEW_SCREENSHOT) await page.screenshot({ path: process.env.PREVIEW_SCREENSHOT })
+  await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Featured examples' }).click()
+  await page.waitForURL('**/#/?section=featured-examples')
+  await page.waitForFunction(() => Array.from(document.querySelectorAll('.example-image img')).every(img => img.complete && img.naturalWidth > 0))
+
+  await page.getByRole('tab', { name: 'CUDA / OptiX' }).focus()
+  await page.keyboard.press('ArrowRight')
+  assert.equal(await page.getByRole('tab', { name: 'CPU / Embree' }).getAttribute('aria-selected'), 'true')
+  assert.match(await page.getByRole('tabpanel').innerText(), /-DBARNEY_BACKEND_CPU=ON.*-DBARNEY_BACKEND_OPTIX=OFF/)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.getByRole('button', { name: 'Copy CPU / Embree code' }).click()
+  await page.getByText('Copied', { exact: true }).waitFor()
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /barney-cpu-build/)
+
+  await page.keyboard.press('/')
+  const box = page.getByRole('combobox', { name: 'Search documentation' })
+  await box.fill('first frame')
+  await page.getByRole('option', { name: 'Render your first frame Tutorials', exact: true }).waitFor()
+  await box.press('Enter')
+  await page.getByRole('heading', { name: 'Render your first frame' }).waitFor()
+  await page.getByText('View the complete example').click()
+  await page.getByText('anariRenderFrame(device, frame);', { exact: true }).waitFor()
+  const download = page.waitForEvent('download')
+  await page.getByRole('link', { name: 'Download first-frame.cpp' }).click()
+  assert.equal((await download).suggestedFilename(), 'first-frame.cpp')
+
+  await page.getByRole('navigation', { name: 'Top navigation' }).getByRole('link', { name: 'Examples' }).click()
+  await page.getByRole('button', { name: 'Volumes' }).click()
+  assert.equal(await page.locator('.example-card').count(), 1)
+  assert.equal(await page.locator('.example-card h3').innerText(), 'Structured volumes')
+  await page.getByRole('link', { name: 'Open guide' }).click()
+  await page.waitForURL('**/#/tutorials/multi-gpu')
+  await page.getByRole('heading', { name: 'Multi-GPU rendering with hayStack' }).waitFor()
+  await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Choose a rendering mode' }).click()
+  await page.waitForURL('**/#/tutorials/multi-gpu?section=run&mode=multi-gpu')
+  const modes = page.getByRole('tablist', { name: 'hayStack rendering mode' })
+  const multi = modes.getByRole('tab', { name: 'Single node · Multi-GPU' })
+  assert.equal(await multi.getAttribute('aria-selected'), 'true')
+  assert.match(await page.getByRole('tabpanel').innerText(), /HS_CUDA_DEVICES=0,1.*hsOffline -dp -ndg 2/)
+  await multi.press('ArrowRight')
+  await page.waitForURL('**/#/tutorials/multi-gpu?section=run&mode=single-device')
+  await modes.getByRole('tab', { name: 'Single device', selected: true }).waitFor()
+  assert.match(await page.getByRole('tabpanel').innerText(), /-o materials\.png/)
+  await modes.getByRole('tab', { name: 'MPI' }).click()
+  await page.waitForURL('**/#/tutorials/multi-gpu?section=run&mode=mpi')
+  await modes.getByRole('tab', { name: 'MPI', selected: true }).waitFor()
+  assert.match(await page.getByRole('tabpanel').innerText(), /mpirun -n 2.*hsOffline -dp -ndg 2/)
+  await page.reload()
+  await page.getByRole('tab', { name: 'MPI', selected: true }).waitFor()
+  await page.goto(`${url}#/tutorials/haystack?section=offline`)
+  await page.getByRole('tab', { name: 'Single device', selected: true }).waitFor()
+  assert.match(await page.locator('#viewer pre').innerText(), /HS_CUDA_DEVICES=0,1.*hsViewer -dp -ndg 2/)
+  await page.getByRole('img', { name: /grid of red spheres/ }).scrollIntoViewIfNeeded()
+  await page.waitForFunction(() => document.querySelector('.tutorial-figure img')?.naturalWidth === 480)
+  await page.keyboard.press('/')
+  await box.fill('hayStack')
+  await page.getByRole('option', { name: 'Multi-GPU rendering with hayStack Tutorials', exact: true }).waitFor()
+  await box.fill('playground')
+  await page.getByText('No matching pages.', { exact: false }).waitFor()
+  await box.press('Escape')
+
+  await page.getByRole('navigation', { name: 'Top navigation' }).getByRole('link', { name: 'Documentation' }).click()
+  await page.waitForURL('**/#/docs')
+  await page.getByRole('main').getByRole('heading', { name: 'Technical documentation', exact: true, level: 1 }).waitFor()
+  assert.equal(await page.locator('.tech-guide-grid a').count(), 5)
+  for (const path of Object.keys(pages).filter(path => path.startsWith('/docs/'))) {
+    await page.locator(`.tech-guide-grid a[href="#${path}"]`).click()
+    await page.getByRole('heading', { name: pages[path].title, exact: true }).waitFor()
+    for (const [id, title] of sections[path]) {
+      await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: title, exact: true }).click()
+      await page.waitForURL(`**/#${path}?section=${id}`)
+      assert.equal(await page.locator(`section#${id} h2`).innerText(), title)
+    }
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Technical documentation' }).click()
+    await page.waitForURL('**/#/docs')
+  }
+  await page.keyboard.press('/')
+  await box.fill('nanovdb grids')
+  await box.press('Enter')
+  await page.waitForURL('**/#/docs/volumes?section=nano-vdb')
+  await page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Render a structured volume' }).click()
+  await page.locator('#example summary').click()
+  await page.getByText('auto field = anariNewSpatialField(device, "structuredRegular");', { exact: true }).waitFor()
+  const volumeDownload = page.waitForEvent('download')
+  await page.getByRole('link', { name: 'Download structured-volume.cpp' }).click()
+  const volumeFile = await volumeDownload
+  assert.equal(volumeFile.suggestedFilename(), 'structured-volume.cpp')
+  assert.match(await readFile(await volumeFile.path(), 'utf8'), /anariNewArray3D/)
+  await page.locator('#example img').scrollIntoViewIfNeeded()
+  await page.waitForFunction(() => document.querySelector('#example img')?.naturalWidth === 384)
+  await page.getByRole('navigation', { name: 'Docs navigation' }).getByRole('link', { name: 'Backends and devices' }).click()
+  const probeDownload = page.waitForEvent('download')
+  await page.getByRole('link', { name: 'Download device-info.cpp' }).click()
+  const probeFile = await probeDownload
+  assert.equal(probeFile.suggestedFilename(), 'device-info.cpp')
+  assert.match(await readFile(await probeFile.path(), 'utf8'), /anariGetDeviceExtensions/)
+
+  const mobile = await open({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+  const phone = mobile.page
+  await phone.getByRole('heading', { name: 'Barney', exact: true }).waitFor()
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  await phone.getByRole('button', { name: 'Open navigation' }).click()
+  await phone.getByRole('navigation', { name: 'Docs navigation' }).getByRole('link', { name: 'Installation' }).click()
+  await phone.getByRole('heading', { name: 'Installation', exact: true }).waitFor()
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  assert.equal(await phone.getByRole('button', { name: 'Open navigation' }).getAttribute('aria-expanded'), 'false')
+  await phone.getByRole('button', { name: 'Open documentation search' }).click()
+  await phone.getByRole('combobox', { name: 'Search documentation' }).fill('missing-token')
+  await phone.getByText('No matching pages.', { exact: false }).waitFor()
+  await phone.getByRole('button', { name: 'Close search' }).click()
+  await phone.getByRole('dialog').waitFor({ state: 'hidden' })
+  await phone.getByRole('button', { name: 'Open navigation' }).click()
+  await phone.getByRole('navigation', { name: 'Docs navigation' }).getByRole('link', { name: 'Multi-GPU with hayStack' }).click()
+  await phone.getByRole('tab', { name: 'Single node · Multi-GPU', selected: true }).waitFor()
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+  await phone.getByRole('button', { name: 'Open navigation' }).click()
+  await phone.getByRole('navigation', { name: 'Docs navigation' }).getByRole('link', { name: 'Volumes and transfer functions' }).click()
+  await phone.getByRole('heading', { name: 'Volumes and transfer functions' }).waitFor()
+  await phone.locator('#example summary').click()
+  assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+
+  assert.deepEqual(errors, [])
+  console.log('Desktop and mobile browser flows passed.')
+} finally {
+  await browser.close()
+}

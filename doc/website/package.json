@@ -1,0 +1,24 @@
+{
+  "name": "barney-docs",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node --test",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "dependencies": {
+    "@nvidia/foundations-css": "1.26.2",
+    "@nvidia/foundations-react-core": "1.26.2",
+    "lucide-react": "^0.577.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1",
+    "vite": "^8.4.6"
+  }
+}

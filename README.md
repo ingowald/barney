@@ -14,6 +14,12 @@ active development. If you run into bugs, missing features, or simply
 broken/outdated documentation please report those at
 https://github.com/NVIDIA/barney 
 
+## Documentation
+
+The [documentation website](doc/website/) includes installation instructions,
+technical guides, and a multi-GPU rendering tutorial with hayStack. Its README
+explains how to preview the site locally.
+
 # What is Barney?
 
 Barney is a renderer that implements that ANARI Cross Platform
